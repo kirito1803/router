@@ -1,17 +1,17 @@
-@'
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 .env
 .env.*
 !.env.example
-runs/
-logs/
 .pytest_cache/
-projects/
+logs/
+projects/*
+!projects/.gitkeep
+runs/*
+!runs/.gitkeep
 *.blend
 *.blend1
 *.STEP
 *.step
 *.stp
-'@ | Set-Content -Encoding utf8 .gitignore

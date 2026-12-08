@@ -1,0 +1,7 @@
+codex_executable: codex
+codex_model: gpt-5.6-terra
+projects_dir: projects
+skills_dir: .agents/skills
+runs_dir: runs
+default_project: default
+context_token_budget: 12000
