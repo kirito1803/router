@@ -1,0 +1,17 @@
+@'
+__pycache__/
+*.pyc
+.venv/
+.env
+.env.*
+!.env.example
+runs/
+logs/
+.pytest_cache/
+projects/
+*.blend
+*.blend1
+*.STEP
+*.step
+*.stp
+'@ | Set-Content -Encoding utf8 .gitignore
