@@ -18,6 +18,7 @@ STOP_WORDS = {
     "của", "cho", "với", "trong", "các", "những", "này", "đó", "và", "là", "một", "được",
     "từ", "theo", "khi", "nào", "nên", "cần", "hãy", "giúp", "kiểm", "tra",
 }
+SHORT_ENGINEERING_TERMS = {"ốc", "trục", "vít", "ổ", "ray", "bạc", "đai", "cữ"}
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,10 @@ class ContextPlan:
 
 def _tokens(text: str) -> list[str]:
     normalized = unicodedata.normalize("NFKC", text).casefold()
-    return [term for term in re.findall(r"[\w]+", normalized, flags=re.UNICODE) if len(term) >= 3]
+    return [
+        term for term in re.findall(r"[\w]+", normalized, flags=re.UNICODE)
+        if len(term) >= 3 or term in SHORT_ENGINEERING_TERMS
+    ]
 
 
 def terms_for(text: str, module_aliases: dict[str, tuple[str, ...]] | None = None) -> list[str]:

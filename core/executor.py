@@ -18,6 +18,7 @@ from .runs import RunLogger
 from .store import SQLiteStore
 from .usage import collect_usage
 from .security import require_safe_text
+from .handoff import read_handoff, validate_handoff
 
 REQUIRED_OPTIONS = (
     "--sandbox", "--json", "--output-last-message", "--cd", "--ephemeral", "--skip-git-repo-check", "--model"
@@ -183,9 +184,11 @@ class CodexAdapter:
         session_strategy: str = "auto",
         resume_session_id: str | None = None,
         resume_requested: bool = False,
+        ownership_check: Callable[[], None] | None = None,
     ) -> ExecutionResult:
         require_safe_text(packet.prompt, "Codex execution prompt")
         logger = RunLogger(runs_dir, packet)
+        handoff_not_before_ns = time.time_ns()
         started = time.perf_counter()
         logger.event("capability_check_started", {"executable": self.executable})
         capabilities = self.inspect()
@@ -208,7 +211,7 @@ class CodexAdapter:
             raise RouterError("Session strategy must be auto, portable, or native.")
         native_available = capabilities.native_resume_compatible
         use_native = session_strategy == "native" or (session_strategy == "auto" and native_available)
-        if use_native and not native_available:
+        if use_native and resume_requested and not native_available:
             error = "Installed Codex CLI cannot safely resume a session with the configured workspace and sandbox. Use portable restoration."
             logger.write_error(error)
             metrics = collect_usage(
@@ -225,7 +228,7 @@ class CodexAdapter:
             resume_session_id = None
         if resume_requested and use_native and not resume_session_id and session_strategy == "auto":
             use_native = False
-        if use_native and resume_session_id is None and session_strategy == "native":
+        if use_native and resume_requested and resume_session_id is None and session_strategy == "native":
             error = "Native continuation requires a stored Codex session ID; this checkpoint only supports portable restoration."
             logger.write_error(error)
             metrics = collect_usage(
@@ -312,6 +315,8 @@ class CodexAdapter:
                     pass
 
         try:
+            if ownership_check:
+                ownership_check()
             logger.open_streams()
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
             process = subprocess.Popen(
@@ -341,6 +346,8 @@ class CodexAdapter:
             input_thread.start()
 
             while True:
+                if ownership_check:
+                    ownership_check()
                 try:
                     returncode = process.wait(timeout=0.25)
                     break
@@ -402,6 +409,21 @@ class CodexAdapter:
                 status = "failed"
                 error = "Codex did not create the requested final-message file; partial output was retained."
         output = logger.output_path.read_text(encoding="utf-8", errors="replace") if logger.output_path.exists() else ""
+        handoff_payload, handoff_source, handoff_issues = read_handoff(
+            Path(packet.workspace), packet.task_id, output, not_before_ns=handoff_not_before_ns
+        )
+        if handoff_payload is not None or handoff_issues:
+            validated_handoff, validation_issues = validate_handoff(handoff_payload, Path(packet.workspace))
+            validation_issues = handoff_issues + validation_issues
+            if validated_handoff is not None and not validation_issues:
+                logger.write_json("handoff.json", {**validated_handoff, "source": handoff_source})
+                logger.event("agent_handoff_validated", {"source": handoff_source, "references_checked": True})
+            else:
+                logger.write_json(
+                    "handoff_validation.json",
+                    {"valid": False, "source": handoff_source, "issues": validation_issues},
+                )
+                logger.event("agent_handoff_rejected", {"source": handoff_source, "issues": validation_issues})
         if error:
             logger.write_error(error)
 
@@ -428,5 +450,5 @@ class CodexAdapter:
         )
         return ExecutionResult(
             logger.run_id, logger.run_dir, returncode, output, error, metrics, status,
-            session_id, use_native,
+            session_id, use_native and capabilities.native_resume_compatible,
         )

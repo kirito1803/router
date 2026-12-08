@@ -1,4 +1,4 @@
-# Engineering Router V0.1
+# Engineering Router V0.1.1
 
 Engineering Router is a local Python CLI for reusable engineering task routing, project context, durable checkpoints, and execution through the installed Codex CLI. It is a personal productivity tool. Routing is manual and does not require a separate LLM.
 
@@ -59,9 +59,9 @@ Workspace-write requires a separate, existing `write_workspace`. Router rejects 
 
 ## Context and ignore rules
 
-Each compile refreshes the index for the selected workspace before retrieval. Index identities include the canonical workspace path, separating source/write copies. Git HEAD is stored separately so `git diff` can reindex changed files while reusing unchanged files across revisions.
+Each compile refreshes the index for the selected workspace before retrieval. Index identities include the canonical workspace path, separating source/write copies. Git HEAD is stored separately so `git diff` can reindex changed files while reusing unchanged files across revisions. Index results report deterministic created/modified/deleted file deltas for Git and non-Git workspaces, plus files scanned, hash work, and scan duration. Unchanged files reuse metadata and cached hashes, including large CAD files.
 
-The indexer honors Git ignore rules, skips common generated directories and sensitive credential paths/content, rejects symlinks that resolve outside the workspace, and also reads an exclusion-only `.routerignore` at the workspace root. Example:
+The indexer honors Git ignore rules, skips common generated directories and sensitive credential paths/content, rejects symlinks that resolve outside the workspace, and also reads an exclusion-only `.routerignore` at the workspace root. Text files receive an initial hash; binary CAD files are tracked by metadata and hashed when a change is detected, avoiding repeated unchanged-file hashing. Example:
 
 ```text
 # Local generated or sensitive content
@@ -70,7 +70,7 @@ customer-dumps/
 *.local.json
 ```
 
-Set `routerignore_file` in `config.yaml` to use a shared ignore file, or pass `--ignore-file` to `index` for a one-off refresh. Secret-path exclusions cannot be overridden. The screen is heuristic, and the Codex CLI still has file access granted by its sandbox; the compiled prompt tells Codex not to open credential paths.
+Set `routerignore_file` in `config.yaml` to use a shared ignore file, or pass `--ignore-file` to `index` for a one-off refresh. Secret-path exclusions cannot be overridden. The screen heuristically checks quoted JSON/YAML/TOML credential keys too. Context exclusion is not an operating-system access restriction: the Codex CLI still has whatever file access its sandbox grants, and ignore rules are not deny lists.
 
 `module_aliases` in `config.yaml` maps canonical module names to bilingual retrieval terms, for example:
 
@@ -107,7 +107,7 @@ Restore verifies the workspace identity, Git revision, modified files, and conte
 
 `codex_session_strategy` accepts `auto`, `portable`, or `native`. `auto` enables native continuation only when installed `codex exec resume --help` exposes the options needed to preserve the selected workspace and sandbox. Otherwise, Router uses a fresh ephemeral invocation with portable checkpoint context. A per-resume override is available with `--strategy`.
 
-On the CLI inspected for this V0.1 update, `exec resume` lacks `--cd` and `--sandbox`; native continuation is therefore reported incompatible and `auto` chooses portable restoration. Use `python main.py doctor` to check your installation.
+On the CLI used for the V0.1 baseline, `exec resume` lacked `--cd` and `--sandbox`; native continuation was reported incompatible and `auto` chose portable restoration. Use `python main.py doctor` to check your installation.
 
 Execution is streamed through `Popen` into `runs/<timestamp>-<id>/`: task and packet JSON, context references, capabilities, JSONL events, stdout JSONL, stderr, partial/final output, usage, validation, and errors. Status distinguishes completed, failed, interrupted, and usage-exhausted runs. There are no automatic retries.
 
@@ -115,13 +115,13 @@ Codex-reported input, cached input, output tokens, and file reads are measured o
 
 ## SQLite migration
 
-Router applies additive migrations on first use and sets SQLite `user_version` to 5. Before upgrading an existing working copy, make a backup:
+Router applies additive migrations on first use and sets SQLite `user_version` to 6. Before upgrading an existing working copy, make a backup:
 
 ```powershell
 Copy-Item projects/pump-test/.router/state.sqlite3 projects/pump-test/.router/state.sqlite3.pre-v0.1.bak
 ```
 
-Migrations retain persistent memory, usage, project/skill text cache, and checkpoint records. The old global relative-path index is derived data and is deleted because it cannot distinguish workspaces or revisions; `plan`, `run`, `context`, or `index` rebuilds the selected index. Existing checkpoints are kept but marked legacy because they lack workspace identity and dependency fingerprints. Review/recreate them rather than restoring them automatically. Approved state on existing memory rows is preserved.
+Migrations retain persistent memory, usage, project/skill text cache, task leases, and checkpoint records. The old global relative-path index is derived data and is deleted because it cannot distinguish workspaces or revisions; `plan`, `run`, `context`, or `index` rebuilds the selected index. Existing checkpoints are kept but marked legacy because they lack workspace identity and dependency fingerprints. Review/recreate them rather than restoring them automatically. Approved state on existing memory rows is preserved.
 
 ## Tests and benchmark
 

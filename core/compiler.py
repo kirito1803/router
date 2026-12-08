@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 import uuid
 
@@ -11,6 +12,7 @@ from .router import ROUTE_GUIDANCE, validate_route
 from .skills import Skill
 from .tokens import estimate_tokens
 from .security import require_safe_text
+from .handoff import handoff_path
 
 
 @dataclass(frozen=True)
@@ -58,6 +60,7 @@ def compile_task(
 ) -> TaskPacket:
     if not task.strip():
         raise ValueError("Task text must not be empty.")
+    resolved_task_id = task_id or "task-" + uuid.uuid4().hex
     if mode not in {"read-only", "workspace-write"}:
         raise ValueError(f"Unsupported execution mode: {mode}")
     route = validate_route(route)
@@ -104,11 +107,20 @@ def compile_task(
         "Do not open credential files or sensitive paths excluded by Router screening; ask for a redacted copy if they are required. "
         "Do not claim calculations, tests, or file changes that were not performed."
     )
+    sections.append(
+        "Optional task handoff: record progress in the JSON file at "
+        f"{handoff_path(Path(workspace), resolved_task_id)}. "
+        "If the selected sandbox does not permit that file write, include the same JSON in a "
+        "```router-handoff fenced block``` in the final response. The object must contain "
+        "completed_steps, pending_steps, proposed_decisions, confirmed_decisions, rejected_variants, "
+        "relevant_artifacts (workspace-relative paths), validation_evidence (objects with claim and "
+        "optional path/command/result), and next_action. This is agent-reported progress, not verified evidence."
+    )
     prompt = "\n\n".join(sections)
     require_safe_text(prompt, "compiled task context")
     return TaskPacket(
         created_at=datetime.now(timezone.utc).isoformat(),
-        task_id=task_id or "task-" + uuid.uuid4().hex,
+        task_id=resolved_task_id,
         objective=(objective or task).strip(),
         project=project.name,
         route=route,

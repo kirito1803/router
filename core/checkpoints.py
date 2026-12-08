@@ -63,6 +63,10 @@ def create_checkpoint(
     next_action: str,
     project: str = "",
     dependency_fingerprints: dict[str, str | None] | None = None,
+    input_fingerprints: dict[str, str | None] | None = None,
+    prior_checkpoint_fingerprints: dict[str, str | None] | None = None,
+    prior_checkpoint_metadata: dict[str, dict[str, int | None]] | None = None,
+    force_rehash_files: set[str] | None = None,
     run_artifacts: list[str] | None = None,
     status: str = "checkpointed",
     session_id: str | None = None,
@@ -74,26 +78,46 @@ def create_checkpoint(
     if mode not in {"read-only", "workspace-write"}:
         raise RouterError("Checkpoint mode must be read-only or workspace-write.")
     hashes: dict[str, str | None] = {}
+    file_metadata: dict[str, dict[str, int | None]] = {}
     normalized_files: list[str] = []
+    force_rehash = force_rehash_files or set()
     for item in modified_files:
         candidate = (workspace / item).resolve()
         if workspace not in candidate.parents:
             raise RouterError(f"Modified file must be inside the checkpoint workspace: {item}")
         relative = candidate.relative_to(workspace).as_posix()
         if candidate.exists() and candidate.is_file():
-            hashes[relative] = _hash_file(candidate)
+            info = candidate.stat()
+            old_metadata = (prior_checkpoint_metadata or {}).get(relative, {})
+            old_hash = (prior_checkpoint_fingerprints or {}).get(relative)
+            if (
+                relative not in force_rehash
+                and old_hash is not None
+                and old_metadata.get("size") == info.st_size
+                and old_metadata.get("mtime_ns") == info.st_mtime_ns
+            ):
+                hashes[relative] = old_hash
+            else:
+                hashes[relative] = _hash_file(candidate)
+            file_metadata[relative] = {"size": info.st_size, "mtime_ns": info.st_mtime_ns}
         else:
             hashes[relative] = None
+            file_metadata[relative] = {"size": None, "mtime_ns": None}
         normalized_files.append(relative)
 
+    inputs: dict[str, str | None] = dict(input_fingerprints or {})
     dependencies: dict[str, str | None] = {}
     for item, expected in (dependency_fingerprints or {}).items():
         raw_candidate = Path(item).expanduser()
         candidate = raw_candidate.resolve() if raw_candidate.is_absolute() else (workspace / raw_candidate).resolve()
-        if not raw_candidate.is_absolute() and workspace not in candidate.parents:
+        inside_workspace = candidate == workspace or workspace in candidate.parents
+        if not raw_candidate.is_absolute() and not inside_workspace:
             raise RouterError(f"Checkpoint dependency must be inside the workspace unless explicitly absolute: {item}")
-        key = str(candidate) if raw_candidate.is_absolute() else candidate.relative_to(workspace).as_posix()
-        dependencies[key] = expected if expected is not None else (_hash_file(candidate) if candidate.is_file() else None)
+        fingerprint = expected if expected is not None else (_hash_file(candidate) if candidate.is_file() else None)
+        if inside_workspace:
+            inputs[candidate.relative_to(workspace).as_posix()] = fingerprint
+        else:
+            dependencies[str(candidate)] = fingerprint
 
     revision = _git_commit(workspace)
 
@@ -115,14 +139,17 @@ def create_checkpoint(
         "git_commit": revision,
         "validation_results": validation_results,
         "next_action": next_action.strip(),
+        "input_fingerprints": inputs,
         "dependency_fingerprints": dependencies,
         "run_artifacts": list(run_artifacts or []),
         "status": status,
         "session_id": session_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    store.save_checkpoint(checkpoint, hashes)
+    store.save_checkpoint(checkpoint, hashes, file_metadata)
     checkpoint["file_hashes"] = hashes
+    checkpoint["checkpoint_fingerprints"] = dict(hashes)
+    checkpoint["checkpoint_file_metadata"] = file_metadata
     checkpoint["valid"] = True
     return checkpoint
 
@@ -140,7 +167,8 @@ def validate_checkpoint(checkpoint: dict[str, Any]) -> tuple[bool, list[str]]:
         issues.append("Workspace identity or Git revision changed since checkpoint.")
     if checkpoint.get("workspace_revision") != revision:
         issues.append("Git revision changed since checkpoint; review dependent files before restoration.")
-    for relative, expected in checkpoint.get("file_hashes", {}).items():
+    checkpoint_fingerprints = checkpoint.get("checkpoint_fingerprints", checkpoint.get("file_hashes", {}))
+    for relative, expected in checkpoint_fingerprints.items():
         path = (workspace / relative).resolve()
         if workspace not in path.parents:
             issues.append(f"Path escaped workspace: {relative}")
@@ -151,6 +179,19 @@ def validate_checkpoint(checkpoint: dict[str, Any]) -> tuple[bool, list[str]]:
             issues.append(f"File is missing: {relative}")
         elif _hash_file(path) != expected:
             issues.append(f"File changed since checkpoint: {relative}")
+    for relative, expected in checkpoint.get("input_fingerprints", {}).items():
+        if relative in checkpoint_fingerprints:
+            continue
+        path = (workspace / relative).resolve()
+        if workspace not in path.parents:
+            issues.append(f"Input dependency path escaped workspace: {relative}")
+        elif expected is None:
+            if path.exists():
+                issues.append(f"Input dependency appeared since checkpoint: {relative}")
+        elif not path.is_file():
+            issues.append(f"Input dependency is missing: {relative}")
+        elif (("text:" + _hash_text_file(path)) if expected.startswith("text:") else _hash_file(path)) != expected:
+            issues.append(f"Input dependency changed since checkpoint: {relative}")
     for relative, expected in checkpoint.get("dependency_fingerprints", {}).items():
         raw_path = Path(relative)
         path = raw_path.resolve() if raw_path.is_absolute() else (workspace / raw_path).resolve()
@@ -187,8 +228,11 @@ def checkpoint_context(checkpoint: dict[str, Any]) -> str:
             "Pending steps:\n" + ("\n".join(f"- {item}" for item in checkpoint["pending"]) or "- None recorded"),
             "Confirmed decisions:\n" + ("\n".join(f"- {item}" for item in checkpoint["decisions"]) or "- None recorded"),
             "Assumptions:\n" + ("\n".join(f"- {item}" for item in checkpoint["assumptions"]) or "- None recorded"),
-            "Modified files and checkpoint hashes:\n" + json.dumps(checkpoint["file_hashes"], ensure_ascii=False),
-            "Context dependency fingerprints:\n" + json.dumps(checkpoint.get("dependency_fingerprints", {}), ensure_ascii=False),
+            "Current checkpoint fingerprints:\n" + json.dumps(
+                checkpoint.get("checkpoint_fingerprints", checkpoint["file_hashes"]), ensure_ascii=False
+            ),
+            "Original input fingerprints:\n" + json.dumps(checkpoint.get("input_fingerprints", {}), ensure_ascii=False),
+            "External dependency fingerprints:\n" + json.dumps(checkpoint.get("dependency_fingerprints", {}), ensure_ascii=False),
             f"Git commit: {checkpoint.get('git_commit') or 'not available'}",
             f"Checkpoint status: {checkpoint.get('status', 'legacy')}",
             "Run artifacts:\n" + ("\n".join(f"- {item}" for item in checkpoint.get("run_artifacts", [])) or "- None recorded"),

@@ -9,8 +9,8 @@ _SECRET_NAME = re.compile(
     r"(?i)(?:^|[-_.])(secret|credential|credentials|token|private[-_]?key|api[-_]?key|access[-_]?key)(?:$|[-_.])"
 )
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?im)\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|secret|token|password|passwd|authorization)\b"
-    r"\s*[:=]\s*(['\"]?)([A-Za-z0-9_./+=-]{12,})"
+    r"""(?im)["']?\b(?:api[_-]?key|access[_-]?key|client[_-]?secret|secret|token|password|passwd|authorization)\b["']?"""
+    r"""\s*[:=]\s*(?:"[^"\r\n]{12,}"|'[^'\r\n]{12,}'|[^\s#]{12,})"""
 )
 _PRIVATE_KEY = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")
 _KNOWN_TOKEN = re.compile(

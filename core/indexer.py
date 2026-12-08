@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -38,6 +39,11 @@ class IndexResult:
     hashes_calculated: int
     symbols_found: int
     fts_available: bool
+    created_files: tuple[str, ...]
+    modified_files: tuple[str, ...]
+    deleted_files: tuple[str, ...]
+    files_scanned: int
+    scan_duration_seconds: float
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -229,6 +235,7 @@ class RepositoryIndexer:
         exclude_paths: tuple[Path, ...] | list[Path] = (),
         ignore_file: Path | None = None,
     ) -> IndexResult:
+        scan_started = time.perf_counter()
         root = root.resolve()
         revision = git_revision(root)
         identity = workspace_identity(root)
@@ -253,6 +260,7 @@ class RepositoryIndexer:
                 and not _router_ignored((current_path / name).relative_to(root).as_posix(), routerignore)
                 and not any((current_path / name).resolve() == item for item in excluded)
             )
+            filenames.sort()
             for filename in filenames:
                 path = current_path / filename
                 relative = path.relative_to(root).as_posix()
@@ -277,15 +285,17 @@ class RepositoryIndexer:
         indexed_paths = {f"{identity}::{relative}" for relative in discovered}
         removed_paths = existing - indexed_paths
         for index_path in removed_paths:
-            store.remove_index_file(index_path)
+            store.remove_index_file(index_path, commit=False)
 
         changed_count = unchanged_count = file_reads = hashes_calculated = symbols_found = 0
+        modified_files: list[str] = []
         for relative, info in discovered.items():
             index_path = f"{identity}::{relative}"
             prior = store.indexed_file(index_path)
             changed_by_git = relative in git_changed
             metadata_changed = prior is None or prior["size"] != info.st_size or prior["mtime_ns"] != info.st_mtime_ns
             absolute = root / Path(relative)
+            extension = absolute.suffix.lower()
             digest: str | None = None
             if prior and not force and not metadata_changed and changed_by_git and info.st_size <= MAX_HASH_BYTES:
                 try:
@@ -296,22 +306,25 @@ class RepositoryIndexer:
                 if digest == prior["sha256"]:
                     unchanged_count += 1
                     if prior["git_changed"] != int(changed_by_git):
-                        store.mark_git_changed(index_path, changed_by_git)
+                        store.mark_git_changed(index_path, changed_by_git, commit=False)
                     continue
             if prior and not force and not metadata_changed and not changed_by_git:
                 unchanged_count += 1
                 if prior["git_changed"] != 0:
-                    store.mark_git_changed(index_path, False)
+                    store.mark_git_changed(index_path, False, commit=False)
                 continue
 
             try:
-                if digest is None:
-                    digest = _sha256(absolute) if info.st_size <= MAX_HASH_BYTES else None
+                hash_eligible = (
+                    info.st_size <= MAX_HASH_BYTES
+                    and (prior is not None or changed_by_git or force or extension in TEXT_EXTENSIONS)
+                )
+                if digest is None and hash_eligible:
+                    digest = _sha256(absolute)
             except OSError:
                 digest = None
             if digest is not None and (not prior or metadata_changed or force or not changed_by_git):
                 hashes_calculated += 1
-            extension = absolute.suffix.lower()
             kind = "python" if extension == ".py" else ("text" if extension in TEXT_EXTENSIONS else "file")
             content: str | None = None
             symbols: list[tuple[str, str, str, int, int, str, str]] = []
@@ -323,7 +336,7 @@ class RepositoryIndexer:
                 except (OSError, UnicodeError):
                     content = None
             if content is not None and sensitive_reasons(content):
-                store.remove_index_file(index_path)
+                store.remove_index_file(index_path, commit=False)
                 continue
             if extension == ".py" and content is not None:
                 symbols, imports = _python_map(content)
@@ -339,10 +352,16 @@ class RepositoryIndexer:
                 symbols=symbols,
                 imports=imports,
                 git_changed=changed_by_git,
+                commit=False,
             )
             changed_count += 1
+            if prior is not None:
+                modified_files.append(relative)
 
-        store.save_workspace_revision(identity, str(root), revision)
+        store.save_workspace_revision(identity, str(root), revision, commit=False)
+        store.connection.commit()
+        created_files = sorted(path.split("::", 1)[1] for path in indexed_paths - existing)
+        deleted_files = sorted(path.split("::", 1)[1] for path in removed_paths)
         return IndexResult(
             root=str(root),
             workspace_identity=identity,
@@ -354,4 +373,9 @@ class RepositoryIndexer:
             hashes_calculated=hashes_calculated,
             symbols_found=symbols_found,
             fts_available=store.fts_available,
+            created_files=tuple(created_files),
+            modified_files=tuple(sorted(modified_files)),
+            deleted_files=tuple(deleted_files),
+            files_scanned=len(discovered),
+            scan_duration_seconds=round(time.perf_counter() - scan_started, 6),
         )

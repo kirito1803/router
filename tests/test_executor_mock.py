@@ -12,6 +12,7 @@ from core.compiler import compile_task
 from core.context import ProjectContext
 from core.executor import CodexAdapter
 from core.store import SQLiteStore
+from core.usage import collect_usage
 
 
 class MockExecutorTests(unittest.TestCase):
@@ -22,6 +23,7 @@ class MockExecutorTests(unittest.TestCase):
             project_dir = root / "project"
             project_dir.mkdir()
             workspace.mkdir()
+            (workspace / "result.step").write_text("geometry", encoding="utf-8")
             project = ProjectContext("mock", project_dir, workspace, None, {"name": "mock"}, ())
             packet = compile_task("Inspect the demo", "inspect", "read-only", project, [])
             observed_command = {}
@@ -41,7 +43,22 @@ class MockExecutorTests(unittest.TestCase):
                 def __init__(self, command, **kwargs):
                     observed_command["command"] = command
                     output_file = Path(command[command.index("--output-last-message") + 1])
-                    output_file.write_text("Mock completed.", encoding="utf-8")
+                    handoff = {
+                        "completed_steps": ["Inspected geometry"],
+                        "pending_steps": [],
+                        "proposed_decisions": [],
+                        "confirmed_decisions": [],
+                        "rejected_variants": [],
+                        "relevant_artifacts": ["result.step"],
+                        "validation_evidence": [{"claim": "Geometry file exists", "path": "result.step"}],
+                        "next_action": "Review the model",
+                    }
+                    output_file.write_text(
+                        "Mock completed.\n```router-handoff\n"
+                        + json.dumps(handoff)
+                        + "\n```",
+                        encoding="utf-8",
+                    )
                     event = {
                         "type": "turn.completed",
                         "usage": {"input_tokens": 84, "cached_input_tokens": 21, "output_tokens": 13},
@@ -66,7 +83,7 @@ class MockExecutorTests(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0)
             self.assertEqual(result.status, "completed")
-            self.assertEqual(result.output, "Mock completed.")
+            self.assertIn("Mock completed.", result.output)
             self.assertIn("--sandbox", observed_command["command"])
             self.assertIn("read-only", observed_command["command"])
             self.assertIn("--ephemeral", observed_command["command"])
@@ -76,6 +93,9 @@ class MockExecutorTests(unittest.TestCase):
             self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", observed_command["command"])
             self.assertTrue((result.run_dir / "task.json").is_file())
             self.assertTrue((result.run_dir / "packet.json").is_file())
+            handoff = json.loads((result.run_dir / "handoff.json").read_text(encoding="utf-8"))
+            self.assertEqual(handoff["progress_source"], "agent-reported")
+            self.assertEqual(handoff["evidence_status"], "not independently verified")
             self.assertTrue((result.run_dir / "context_references.json").is_file())
             self.assertTrue((result.run_dir / "events.jsonl").is_file())
             self.assertEqual(result.metrics["input_tokens"]["value"], 84)
@@ -295,7 +315,7 @@ class MockExecutorTests(unittest.TestCase):
                 "core.executor.subprocess.run", side_effect=fake_run
             ), patch("core.executor.subprocess.Popen", side_effect=NativeFakeProcess):
                 adapter = CodexAdapter("codex-mock")
-                first = adapter.execute(packet, root / "runs", store, session_strategy="auto")
+                first = adapter.execute(packet, root / "runs", store, session_strategy="native")
                 resumed = adapter.execute(
                     packet,
                     root / "runs",
@@ -312,6 +332,88 @@ class MockExecutorTests(unittest.TestCase):
             self.assertEqual(observed[1][1:4], ["exec", "resume", "native-123"])
             self.assertIn("--cd", observed[1])
             self.assertTrue(resumed.native_resumable)
+
+    def test_explicit_native_strategy_can_start_before_resume_capability_is_available(self):
+        with TemporaryDirectory(prefix="router-native-start-test-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            project_dir = root / "project"
+            workspace.mkdir()
+            project_dir.mkdir()
+            project = ProjectContext("mock", project_dir, workspace, None, {"name": "mock"}, ())
+            packet = compile_task("Start a native session", "inspect", "read-only", project, [])
+            commands = []
+
+            def fake_run(command, **kwargs):
+                if command[-1] == "--version":
+                    return SimpleNamespace(returncode=0, stdout="codex-cli 99.0", stderr="")
+                if command[1:3] == ["exec", "resume"]:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="resume options unavailable")
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="--sandbox --json --output-last-message --cd --ephemeral --skip-git-repo-check --model",
+                    stderr="",
+                )
+
+            class NativeStartProcess:
+                def __init__(self, command, **kwargs):
+                    commands.append(command)
+                    output_file = Path(command[command.index("--output-last-message") + 1])
+                    output_file.write_text("Started.", encoding="utf-8")
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO('{"type":"thread.started","thread_id":"native-start"}\n')
+                    self.stderr = io.StringIO()
+                    self.returncode = 0
+
+                def wait(self, timeout=None):
+                    return self.returncode
+
+                def poll(self):
+                    return self.returncode
+
+            with SQLiteStore(project_dir) as store, patch(
+                "core.executor.subprocess.run", side_effect=fake_run
+            ), patch("core.executor.subprocess.Popen", side_effect=NativeStartProcess):
+                result = CodexAdapter("codex-mock").execute(
+                    packet, root / "runs", store, session_strategy="native"
+                )
+            self.assertEqual(result.status, "completed")
+            self.assertEqual(result.session_id, "native-start")
+            self.assertFalse(result.native_resumable)
+            self.assertNotIn("--ephemeral", commands[0])
+
+    def test_usage_snapshots_are_not_added_to_per_turn_records(self):
+        common = {
+            "run_id": "usage-test",
+            "duration_seconds": 1.0,
+            "estimated_input_tokens": 10,
+            "context_estimated_tokens": 5,
+            "router_file_reads": 0,
+            "context_preparation_seconds": 0.1,
+            "process_returncode": 0,
+        }
+        multiple_turns = collect_usage(
+            [
+                {"type": "turn.completed", "usage": {"input_tokens": 20, "output_tokens": 3}},
+                {"type": "turn.completed", "usage": {"input_tokens": 25, "output_tokens": 4}},
+            ],
+            **common,
+        )
+        self.assertIsNone(multiple_turns["input_tokens"]["value"])
+        self.assertIn("not aggregated", multiple_turns["input_tokens"]["source"])
+
+        total_snapshot = collect_usage(
+            [
+                {"type": "turn.completed", "usage": {"input_tokens": 20, "output_tokens": 3}},
+                {"type": "thread.token_usage.updated", "token_usage": {
+                    "total_token_usage": {"input_tokens": 45, "output_tokens": 7},
+                    "last_token_usage": {"input_tokens": 25, "output_tokens": 4},
+                }},
+            ],
+            **common,
+        )
+        self.assertEqual(total_snapshot["input_tokens"]["value"], 45)
+        self.assertEqual(total_snapshot["output_tokens"]["value"], 7)
 
 
 if __name__ == "__main__":

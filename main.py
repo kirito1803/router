@@ -13,7 +13,7 @@ from typing import Any
 
 import yaml
 
-from core.checkpoints import create_checkpoint, git_modified_files, latest_valid_checkpoint, restore_checkpoint, validate_checkpoint
+from core.checkpoints import create_checkpoint, latest_valid_checkpoint, restore_checkpoint, validate_checkpoint
 from core.compiler import TaskPacket, compile_task
 from core.config import AppConfig, load_config
 from core.context import load_project
@@ -21,6 +21,8 @@ from core.context_compiler import ContextPlan, build_context_plan
 from core.errors import RouterError
 from core.executor import CodexAdapter
 from core.indexer import RepositoryIndexer
+from core.leases import TaskLease
+from core.manifest import refresh_workspace_manifest
 from core.router import ROUTES
 from core.scaffold import ensure_project, initialize
 from core.skills import Skill, discover_skills, select_skills
@@ -248,11 +250,20 @@ def _auto_checkpoint(
     *,
     session_id: str | None = None,
     previous: dict[str, Any] | None = None,
+    observed_changes: dict[str, set[str]] | None = None,
+    exclude_paths: tuple[Path, ...] = (),
 ) -> str:
     store.update_task_status(packet.task_id, status, run_id)
     detail = error or f"Codex process status: {status} (return code {returncode})."
     prior_files = previous.get("modified_files", []) if previous else []
-    modified = sorted(set(prior_files + git_modified_files(Path(packet.workspace))))
+    workspace = Path(packet.workspace).resolve()
+    scan = refresh_workspace_manifest(workspace, store, exclude_paths=exclude_paths)
+    if observed_changes is not None:
+        for action, paths in (("created", scan.created), ("modified", scan.modified), ("deleted", scan.deleted)):
+            for path in paths:
+                observed_changes.setdefault(path, set()).add(action)
+    changed_files = set(observed_changes or {})
+    modified = sorted(set(prior_files) | changed_files)
     pending = list(previous.get("pending", [])) if previous else []
     if not pending:
         pending = ["Review the saved Codex output and validate the engineering result."]
@@ -266,9 +277,13 @@ def _auto_checkpoint(
     if assumption not in assumptions:
         assumptions.append(assumption)
     dependencies = dict(previous.get("dependency_fingerprints", {})) if previous else {}
+    inputs = dict(previous.get("input_fingerprints", {})) if previous else {}
     for path, fingerprint in packet.dependency_fingerprints.items():
-        dependencies.setdefault(path, fingerprint)
-    workspace = Path(packet.workspace).resolve()
+        candidate = Path(path).expanduser().resolve()
+        if workspace == candidate or workspace in candidate.parents:
+            inputs.setdefault(candidate.relative_to(workspace).as_posix(), fingerprint)
+        else:
+            dependencies.setdefault(str(candidate), fingerprint)
     for external_path in [*packet.project_context_files, *(item.get("path", "") for item in packet.skills)]:
         candidate = Path(external_path).expanduser()
         if candidate.is_absolute() and candidate.resolve().is_file():
@@ -290,7 +305,11 @@ def _auto_checkpoint(
         str(run_dir / "stdout.jsonl"), str(run_dir / "stderr.txt"),
         str(run_dir / "partial_output.txt"), str(run_dir / "output.txt"),
         str(run_dir / "usage.json"), str(run_dir / "validation.json"),
+        str(run_dir / "workspace_changes.json"),
     ])
+    for optional_artifact in ("handoff.json", "handoff_validation.json"):
+        if (run_dir / optional_artifact).is_file():
+            artifact_paths.append(str(run_dir / optional_artifact))
     checkpoint = create_checkpoint(
         store,
         workspace,
@@ -307,9 +326,27 @@ def _auto_checkpoint(
         validation_results=(list(previous.get("validation_results", [])) if previous else []) + [detail],
         next_action=(previous.get("next_action") if previous else "Review the saved Codex output and validate the engineering result."),
         dependency_fingerprints=dependencies,
+        input_fingerprints=inputs,
+        prior_checkpoint_fingerprints=(
+            previous.get("checkpoint_fingerprints", previous.get("file_hashes", {})) if previous else None
+        ),
+        prior_checkpoint_metadata=previous.get("checkpoint_file_metadata") if previous else None,
+        force_rehash_files=set(scan.modified),
         run_artifacts=list(dict.fromkeys(artifact_paths)),
         status=status,
         session_id=session_id,
+    )
+    (run_dir / "workspace_changes.json").write_text(
+        _json({
+            "created": list(scan.created),
+            "modified": list(scan.modified),
+            "deleted": list(scan.deleted),
+            "run_changes": {path: sorted(actions) for path, actions in sorted((observed_changes or {}).items())},
+            "files_scanned": scan.files_scanned,
+            "scan_duration_seconds": scan.scan_duration_seconds,
+            "hashes_calculated": scan.hashes_calculated,
+        }),
+        encoding="utf-8",
     )
     return checkpoint["id"]
 
@@ -390,29 +427,40 @@ def _handle_plan_or_run(args: argparse.Namespace, config: AppConfig, *, execute:
         if not execute or args.dry_run:
             _print_packet(packet)
             return 0
-        store.ensure_task({
-            "task_id": packet.task_id, "project": packet.project, "objective": packet.objective,
-            "route": packet.route, "mode": packet.mode, "workspace": packet.workspace,
-            "workspace_identity": packet.workspace_identity,
-        })
-        previous = latest_valid_checkpoint(store, packet.task_id)
-
-        def periodic_checkpoint(run_id: str, run_dir: Path, status: str, session_id: str | None) -> None:
-            _auto_checkpoint(
-                store, packet, run_id, run_dir, status, None, None,
-                session_id=session_id, previous=previous,
+        with TaskLease(store, packet.task_id) as lease:
+            store.ensure_task({
+                "task_id": packet.task_id, "project": packet.project, "objective": packet.objective,
+                "route": packet.route, "mode": packet.mode, "workspace": packet.workspace,
+                "workspace_identity": packet.workspace_identity,
+            })
+            refresh_workspace_manifest(
+                Path(packet.workspace), store,
+                exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
             )
+            previous = latest_valid_checkpoint(store, packet.task_id)
+            observed_changes: dict[str, set[str]] = {}
 
-        result = CodexAdapter(config.codex_executable, config.codex_model).execute(
-            packet, config.runs_dir, store, checkpoint_callback=periodic_checkpoint,
-            session_strategy=config.codex_session_strategy,
-        )
-        report = write_validation(result)
-        checkpoint_id = _auto_checkpoint(
-            store, packet, result.run_id, result.run_dir, result.status, result.returncode,
-            result.error, session_id=result.session_id if result.native_resumable else None, previous=previous,
-        )
-        store.update_task_status(packet.task_id, result.status, result.run_id)
+            def periodic_checkpoint(run_id: str, run_dir: Path, status: str, session_id: str | None) -> None:
+                nonlocal previous
+                checkpoint_id = _auto_checkpoint(
+                    store, packet, run_id, run_dir, status, None, None,
+                    session_id=session_id, previous=previous, observed_changes=observed_changes,
+                    exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+                )
+                previous = store.get_checkpoint(checkpoint_id)
+
+            result = CodexAdapter(config.codex_executable, config.codex_model).execute(
+                packet, config.runs_dir, store, checkpoint_callback=periodic_checkpoint,
+                session_strategy=config.codex_session_strategy, ownership_check=lease.assert_owned,
+            )
+            report = write_validation(result)
+            checkpoint_id = _auto_checkpoint(
+                store, packet, result.run_id, result.run_dir, result.status, result.returncode,
+                result.error, session_id=result.session_id if result.native_resumable else None, previous=previous,
+                observed_changes=observed_changes,
+                exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+            )
+            store.update_task_status(packet.task_id, result.status, result.run_id)
         print(f"Run: {result.run_id}")
         print(f"Task ID: {packet.task_id}")
         print(f"Checkpoint: {checkpoint_id}")
@@ -650,29 +698,42 @@ def _handle_resume(args: argparse.Namespace, config: AppConfig) -> int:
         if args.dry_run:
             _print_packet(packet)
             return 0
-        store.ensure_task({
-            "task_id": packet.task_id, "project": packet.project, "objective": packet.objective,
-            "route": packet.route, "mode": packet.mode, "workspace": packet.workspace,
-            "workspace_identity": packet.workspace_identity,
-        })
-        def periodic_checkpoint(run_id: str, run_dir: Path, status: str, session_id: str | None) -> None:
-            _auto_checkpoint(
-                store, packet, run_id, run_dir, status, None, None,
-                session_id=session_id, previous=checkpoint,
+        with TaskLease(store, packet.task_id) as lease:
+            store.ensure_task({
+                "task_id": packet.task_id, "project": packet.project, "objective": packet.objective,
+                "route": packet.route, "mode": packet.mode, "workspace": packet.workspace,
+                "workspace_identity": packet.workspace_identity,
+            })
+            refresh_workspace_manifest(
+                Path(packet.workspace), store,
+                exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
             )
+            observed_changes: dict[str, set[str]] = {}
 
-        result = CodexAdapter(config.codex_executable, config.codex_model).execute(
-            packet, config.runs_dir, store, checkpoint_callback=periodic_checkpoint,
-            session_strategy=args.strategy or config.codex_session_strategy,
-            resume_session_id=checkpoint.get("session_id"),
-            resume_requested=True,
-        )
-        report = write_validation(result)
-        next_checkpoint_id = _auto_checkpoint(
-            store, packet, result.run_id, result.run_dir, result.status, result.returncode,
-            result.error, session_id=result.session_id if result.native_resumable else None, previous=checkpoint,
-        )
-        store.update_task_status(packet.task_id, result.status, result.run_id)
+            def periodic_checkpoint(run_id: str, run_dir: Path, status: str, session_id: str | None) -> None:
+                nonlocal checkpoint
+                checkpoint_id = _auto_checkpoint(
+                    store, packet, run_id, run_dir, status, None, None,
+                    session_id=session_id, previous=checkpoint, observed_changes=observed_changes,
+                    exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+                )
+                checkpoint = store.get_checkpoint(checkpoint_id)
+
+            result = CodexAdapter(config.codex_executable, config.codex_model).execute(
+                packet, config.runs_dir, store, checkpoint_callback=periodic_checkpoint,
+                session_strategy=args.strategy or config.codex_session_strategy,
+                resume_session_id=checkpoint.get("session_id"),
+                resume_requested=True,
+                ownership_check=lease.assert_owned,
+            )
+            report = write_validation(result)
+            next_checkpoint_id = _auto_checkpoint(
+                store, packet, result.run_id, result.run_dir, result.status, result.returncode,
+                result.error, session_id=result.session_id if result.native_resumable else None, previous=checkpoint,
+                observed_changes=observed_changes,
+                exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+            )
+            store.update_task_status(packet.task_id, result.status, result.run_id)
         print(f"Resumed checkpoint {checkpoint['id']} in new run {result.run_id}")
         print(f"Task ID: {packet.task_id}")
         print(f"Checkpoint: {next_checkpoint_id}")

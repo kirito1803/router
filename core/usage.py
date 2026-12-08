@@ -3,22 +3,38 @@
 from typing import Any
 
 
-def _find_usage(value: Any) -> dict[str, Any] | None:
+def _find_total_usage(value: Any) -> dict[str, Any] | None:
     if isinstance(value, dict):
-        for key in ("token_usage", "usage", "last_token_usage", "total_token_usage"):
-            candidate = value.get(key)
-            if isinstance(candidate, dict) and any(name in candidate for name in ("input_tokens", "output_tokens")):
-                return candidate
+        candidate = value.get("total_token_usage")
+        if isinstance(candidate, dict) and any(name in candidate for name in ("input_tokens", "output_tokens")):
+            return candidate
         for nested in value.values():
-            found = _find_usage(nested)
+            found = _find_total_usage(nested)
             if found:
                 return found
     elif isinstance(value, list):
         for nested in value:
-            found = _find_usage(nested)
+            found = _find_total_usage(nested)
             if found:
                 return found
     return None
+
+
+def _reported_usage(events: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, str]:
+    totals = [_find_total_usage(event) for event in events]
+    totals = [usage for usage in totals if usage is not None]
+    if totals:
+        return totals[-1], "latest Codex total_token_usage snapshot"
+    completed_turns = [
+        event["usage"] for event in events
+        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict)
+        and any(key in event["usage"] for key in ("input_tokens", "output_tokens"))
+    ]
+    if len(completed_turns) == 1:
+        return completed_turns[0], "single Codex turn.completed usage record"
+    if len(completed_turns) > 1:
+        return None, "multiple per-turn records without a cumulative total; not aggregated"
+    return None, "Codex JSON usage event unavailable"
 
 
 def _cached_input(usage: dict[str, Any]) -> int | None:
@@ -48,12 +64,9 @@ def collect_usage(
     context_preparation_seconds: float,
     process_returncode: int | None,
 ) -> dict[str, Any]:
-    codex_usage = None
+    codex_usage, usage_source = _reported_usage(events)
     codex_file_reads = None
     for event in events:
-        usage = _find_usage(event)
-        if usage:
-            codex_usage = usage
         event_type = str(event.get("type", "")).lower()
         if "file_read" in event_type or "read_file" in event_type:
             codex_file_reads = (codex_file_reads or 0) + 1
@@ -65,9 +78,9 @@ def collect_usage(
         "run_id": run_id,
         "execution_duration_seconds": _metric(round(duration_seconds, 3), "Router monotonic clock"),
         "context_preparation_seconds": _metric(round(context_preparation_seconds, 3), "Router monotonic clock"),
-        "input_tokens": _metric(input_tokens, "Codex JSON usage event" if input_tokens is not None else "unavailable", "measured" if input_tokens is not None else "unavailable"),
-        "cached_input_tokens": _metric(cached_tokens, "Codex JSON usage event" if cached_tokens is not None else "unavailable", "measured" if cached_tokens is not None else "unavailable"),
-        "output_tokens": _metric(output_tokens, "Codex JSON usage event" if output_tokens is not None else "unavailable", "measured" if output_tokens is not None else "unavailable"),
+        "input_tokens": _metric(input_tokens, usage_source, "measured" if input_tokens is not None else "unavailable"),
+        "cached_input_tokens": _metric(cached_tokens, usage_source, "measured" if cached_tokens is not None else "unavailable"),
+        "output_tokens": _metric(output_tokens, usage_source, "measured" if output_tokens is not None else "unavailable"),
         "estimated_input_tokens": _metric(estimated_input_tokens, "prompt characters divided by four", "estimated"),
         "estimated_context_tokens": _metric(context_estimated_tokens, "selected context characters divided by four", "estimated"),
         "router_file_reads": _metric(router_file_reads, "Router context, skill, index text, and hash reads"),

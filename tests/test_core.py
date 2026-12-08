@@ -5,14 +5,20 @@ import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
+import core.checkpoints as checkpoints_module
 from core.checkpoints import create_checkpoint, latest_valid_checkpoint, restore_checkpoint
 from core.compiler import compile_task
 from core.context import load_project
 from core.context_compiler import build_context_plan
 from core.errors import RouterError
 from core.indexer import RepositoryIndexer
+from core.handoff import validate_handoff
+from core.leases import TaskLease
+from core.manifest import refresh_workspace_manifest
 from core.router import ROUTES, validate_route
+from core.security import sensitive_reasons
 from core.skills import discover_skills, select_skills
 from core.store import SQLiteStore
 
@@ -179,12 +185,99 @@ class RouterCoreTests(unittest.TestCase):
             second = indexer.refresh(project.source_workspace, store)
             self.assertEqual(second.changed, 0)
             self.assertEqual(second.file_reads, 0)
+            self.assertEqual(second.hashes_calculated, 0)
             self.assertGreaterEqual(second.unchanged, 2)
 
             module.write_text("class Carriage:\n    def move(self, distance, speed=1):\n        return distance * speed\n", encoding="utf-8")
             third = indexer.refresh(project.source_workspace, store)
             self.assertEqual(third.changed, 1)
             self.assertGreater(third.file_reads, 0)
+
+    def test_non_git_workspace_manifest_reports_created_modified_and_deleted_cad_files(self):
+        with TemporaryDirectory(prefix="router-manifest-test-") as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            stable = workspace / "stable.step"
+            stable.write_bytes(b"CAD geometry " * 4096)
+            for index in range(128):
+                (workspace / f"assembly_{index:03}.step").write_bytes(b"CAD geometry " * 1024)
+            with SQLiteStore(root / "project") as store:
+                indexer = RepositoryIndexer()
+                first = indexer.refresh(workspace, store)
+                self.assertIn("stable.step", first.created_files)
+                self.assertGreaterEqual(first.files_scanned, 129)
+                self.assertGreaterEqual(first.scan_duration_seconds, 0)
+                self.assertLess(first.scan_duration_seconds, 5)
+                self.assertEqual(first.hashes_calculated, 0)
+
+                second = indexer.refresh(workspace, store)
+                self.assertEqual(second.changed, 0)
+                self.assertEqual(second.hashes_calculated, 0)
+                self.assertLess(second.scan_duration_seconds, 5)
+
+                created = workspace / "new.step"
+                created.write_bytes(b"new geometry")
+                stable.write_bytes(b"changed geometry " * 2048)
+                third = indexer.refresh(workspace, store)
+                self.assertIn("new.step", third.created_files)
+                self.assertIn("stable.step", third.modified_files)
+
+                created.unlink()
+                fourth = indexer.refresh(workspace, store)
+                self.assertIn("new.step", fourth.deleted_files)
+
+                (workspace / ".gitignore").write_text("*.step\n", encoding="utf-8")
+                ignored = workspace / "ignored.step"
+                ignored.write_bytes(b"manufacturing output")
+                manifest_first = refresh_workspace_manifest(workspace, store)
+                self.assertIn("stable.step", manifest_first.created)
+                self.assertIn("ignored.step", manifest_first.created)
+                self.assertEqual(manifest_first.hashes_calculated, 0)
+                ignored.write_bytes(b"updated manufacturing output")
+                manifest_second = refresh_workspace_manifest(workspace, store)
+                self.assertIn("ignored.step", manifest_second.modified)
+                self.assertEqual(manifest_second.hashes_calculated, 1)
+                ignored.unlink()
+                manifest_third = refresh_workspace_manifest(workspace, store)
+                self.assertIn("ignored.step", manifest_third.deleted)
+
+    def test_quoted_structured_credential_assignments_are_screened(self):
+        samples = (
+            '{"password": "fakePassword123456"}',
+            '{"password": "fake password 123456"}',
+            'password: "fakePassword123456"',
+            'password = "fakePassword123456"',
+        )
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertIn("credential-like assignment", sensitive_reasons(sample))
+        names = ("settings.json", "application.yaml", "config.toml")
+        for name, sample in zip(names, (samples[0], samples[2], samples[3])):
+            (self.fixture.source / name).write_text(sample, encoding="utf-8")
+        project = load_project(self.fixture.projects, "demo")
+        with SQLiteStore(project.project_dir) as store:
+            result = RepositoryIndexer().refresh(project.source_workspace, store)
+            indexed_names = {
+                path.split("::", 1)[1] for path in store.index_paths(result.workspace_identity)
+            }
+        self.assertTrue(set(names).isdisjoint(indexed_names))
+
+    def test_short_vietnamese_engineering_terms_retrieve_indexed_files(self):
+        source = self.fixture.source / "fastener.md"
+        source.write_text("Ốc M6 giữ nắp gá vào thân.", encoding="utf-8")
+        project = load_project(self.fixture.projects, "demo")
+        with SQLiteStore(project.project_dir) as store:
+            indexed = RepositoryIndexer().refresh(project.source_workspace, store)
+            plan = build_context_plan(
+                "Kiểm tra ốc",
+                project,
+                [],
+                store,
+                token_budget=5000,
+                workspace_identity=indexed.workspace_identity,
+            )
+        self.assertTrue(any(section.reference.startswith("fastener.md#L") for section in plan.sections))
 
     def test_indexer_reuses_unchanged_files_across_git_revisions(self):
         with TemporaryDirectory(prefix="router-index-revision-") as temporary:
@@ -428,6 +521,104 @@ class RouterCoreTests(unittest.TestCase):
             with self.assertRaisesRegex(RouterError, "Dependency file changed"):
                 restore_checkpoint(store, checkpoint["id"])
 
+    def test_checkpoint_resume_accepts_modified_indexed_python_input(self):
+        source_file = self.fixture.write / "part.py"
+        source_file.write_text("VALUE = 1\n", encoding="utf-8")
+        project = load_project(self.fixture.projects, "demo")
+        with SQLiteStore(project.project_dir) as store:
+            indexed = RepositoryIndexer().refresh(project.write_workspace, store)
+            original_hash = store.indexed_file(f"{indexed.workspace_identity}::part.py")["sha256"]
+            source_file.write_text("VALUE = 2\n", encoding="utf-8")
+            checkpoint = create_checkpoint(
+                store,
+                project.write_workspace,
+                task_id="modified-input-task",
+                objective="Inspect and adjust part.py",
+                route="design",
+                mode="workspace-write",
+                completed=["Read and adjusted part.py"],
+                pending=["Review the result"],
+                decisions=[],
+                assumptions=[],
+                modified_files=["part.py"],
+                validation_results=[],
+                next_action="Review the modified value",
+                dependency_fingerprints={"part.py": original_hash},
+            )
+            restored = restore_checkpoint(store, checkpoint["id"])
+        self.assertTrue(restored["valid"])
+        self.assertEqual(restored["input_fingerprints"]["part.py"], original_hash)
+        self.assertEqual(restored["checkpoint_fingerprints"]["part.py"], hashlib.sha256(
+            source_file.read_bytes()
+        ).hexdigest())
+
+    def test_checkpoint_reuses_hash_for_unchanged_modified_cad_file(self):
+        cad_file = self.fixture.write / "assembly.step"
+        cad_file.write_bytes(b"geometry " * 10000)
+        project = load_project(self.fixture.projects, "demo")
+        with SQLiteStore(project.project_dir) as store:
+            first = create_checkpoint(
+                store, project.write_workspace, task_id="cad-hash-task", objective="Review the assembly",
+                route="review", mode="workspace-write", completed=[], pending=[], decisions=[],
+                assumptions=[], modified_files=["assembly.step"], validation_results=[],
+                next_action="Review the assembly",
+            )
+            with patch(
+                "core.checkpoints._hash_file", wraps=checkpoints_module._hash_file
+            ) as hash_file:
+                second = create_checkpoint(
+                    store, project.write_workspace, task_id="cad-hash-task", objective="Review the assembly",
+                    route="review", mode="workspace-write", completed=[], pending=[], decisions=[],
+                    assumptions=[], modified_files=["assembly.step"], validation_results=[],
+                    next_action="Review the assembly",
+                    prior_checkpoint_fingerprints=first["checkpoint_fingerprints"],
+                    prior_checkpoint_metadata=first["checkpoint_file_metadata"],
+                )
+            self.assertEqual(hash_file.call_count, 0)
+            self.assertEqual(
+                second["checkpoint_fingerprints"]["assembly.step"],
+                first["checkpoint_fingerprints"]["assembly.step"],
+            )
+
+    def test_handoff_schema_marks_progress_unverified_and_rejects_bad_paths(self):
+        workspace = self.fixture.source.resolve()
+        (workspace / "result.step").write_text("geometry", encoding="utf-8")
+        payload = {
+            "completed_steps": ["Measured the interface"],
+            "pending_steps": ["Review tolerance stack"],
+            "proposed_decisions": ["Use a 6 mm pin"],
+            "confirmed_decisions": [],
+            "rejected_variants": ["Press fit"],
+            "relevant_artifacts": ["result.step"],
+            "validation_evidence": [{"claim": "File exists", "path": "result.step"}],
+            "next_action": "Review the tolerance stack",
+        }
+        validated, issues = validate_handoff(payload, workspace)
+        self.assertFalse(issues)
+        self.assertEqual(validated["progress_source"], "agent-reported")
+        self.assertEqual(validated["evidence_status"], "not independently verified")
+        payload["relevant_artifacts"] = ["../outside.step"]
+        rejected, issues = validate_handoff(payload, workspace)
+        self.assertIsNone(rejected)
+        self.assertTrue(any("escapes the workspace" in issue for issue in issues))
+
+    def test_task_lease_rejects_live_owner_and_recovers_expired_owner_safely(self):
+        with TemporaryDirectory(prefix="router-lease-test-") as temporary:
+            with SQLiteStore(Path(temporary) / "project") as store:
+                first = TaskLease(store, "same-task", ttl_seconds=9)
+                first.__enter__()
+                with self.assertRaisesRegex(RouterError, "already owned"):
+                    TaskLease(store, "same-task", ttl_seconds=9).__enter__()
+                store.connection.execute(
+                    "UPDATE task_leases SET expires_at=0 WHERE task_id=?", ("same-task",)
+                )
+                store.connection.commit()
+                second = TaskLease(store, "same-task", ttl_seconds=9)
+                second.__enter__()
+                first.release()
+                second.assert_owned()
+                second.release()
+
     def test_existing_sqlite_state_migrates_without_losing_memory_or_checkpoints(self):
         with TemporaryDirectory(prefix="router-sqlite-migration-") as temporary:
             project_dir = Path(temporary) / "demo"
@@ -477,13 +668,25 @@ class RouterCoreTests(unittest.TestCase):
                 checkpoint_columns = {
                     row[1] for row in migrated.connection.execute("PRAGMA table_info(checkpoints)")
                 }
+                file_columns = {
+                    row[1] for row in migrated.connection.execute("PRAGMA table_info(checkpoint_files)")
+                }
+                tables = {
+                    row[0] for row in migrated.connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
                 self.assertEqual(memory["approval_state"], "approved")
                 self.assertEqual(memory["content"], "Keep the rail width at 40 mm")
                 self.assertEqual(checkpoint["objective"], "Review rail")
                 self.assertEqual(checkpoint["status"], "legacy")
                 self.assertEqual(migrated.repository_stats()["files"], 0)
-                self.assertTrue({"workspace_identity", "run_artifacts_json", "session_id"} <= checkpoint_columns)
-                self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 5)
+                self.assertTrue({
+                    "workspace_identity", "input_fingerprints_json", "run_artifacts_json", "session_id"
+                } <= checkpoint_columns)
+                self.assertTrue({"size", "mtime_ns"} <= file_columns)
+                self.assertTrue({"workspace_manifest", "task_leases"} <= tables)
+                self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 6)
 
 
 if __name__ == "__main__":

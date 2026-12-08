@@ -64,6 +64,7 @@ class SQLiteStore:
                 created_at TEXT NOT NULL,
                 workspace_identity TEXT NOT NULL DEFAULT '',
                 workspace_revision TEXT,
+                input_fingerprints_json TEXT NOT NULL DEFAULT '{}',
                 dependency_fingerprints_json TEXT NOT NULL DEFAULT '{}',
                 run_artifacts_json TEXT NOT NULL DEFAULT '[]',
                 status TEXT NOT NULL DEFAULT 'legacy',
@@ -73,6 +74,8 @@ class SQLiteStore:
                 checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
                 path TEXT NOT NULL,
                 sha256 TEXT,
+                size INTEGER,
+                mtime_ns INTEGER,
                 PRIMARY KEY (checkpoint_id, path)
             );
             CREATE TABLE IF NOT EXISTS repo_files (
@@ -89,6 +92,14 @@ class SQLiteStore:
                 root TEXT NOT NULL,
                 revision TEXT,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS workspace_manifest (
+                workspace_identity TEXT NOT NULL,
+                path TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                sha256 TEXT,
+                PRIMARY KEY (workspace_identity,path)
             );
             CREATE TABLE IF NOT EXISTS repo_documents (
                 path TEXT PRIMARY KEY REFERENCES repo_files(path) ON DELETE CASCADE,
@@ -137,6 +148,12 @@ class SQLiteStore:
                 latest_run TEXT,
                 updated_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_leases (
+                task_id TEXT PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                expires_at REAL NOT NULL,
+                heartbeat_at REAL NOT NULL
+            );
             """
         )
         self._migrate_columns()
@@ -166,6 +183,8 @@ class SQLiteStore:
             self.connection.execute("PRAGMA user_version=4")
         if version < 5:
             self.connection.execute("PRAGMA user_version=5")
+        if version < 6:
+            self.connection.execute("PRAGMA user_version=6")
 
     def _migrate_columns(self) -> None:
         """Apply additive SQLite migrations without discarding existing local state."""
@@ -173,6 +192,7 @@ class SQLiteStore:
         additions = {
             "workspace_identity": "TEXT NOT NULL DEFAULT ''",
             "workspace_revision": "TEXT",
+            "input_fingerprints_json": "TEXT NOT NULL DEFAULT '{}'",
             "dependency_fingerprints_json": "TEXT NOT NULL DEFAULT '{}'",
             "run_artifacts_json": "TEXT NOT NULL DEFAULT '[]'",
             "status": "TEXT NOT NULL DEFAULT 'legacy'",
@@ -181,6 +201,10 @@ class SQLiteStore:
         for name, declaration in additions.items():
             if name not in columns:
                 self.connection.execute(f"ALTER TABLE checkpoints ADD COLUMN {name} {declaration}")
+        file_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(checkpoint_files)")}
+        for name in ("size", "mtime_ns"):
+            if name not in file_columns:
+                self.connection.execute(f"ALTER TABLE checkpoint_files ADD COLUMN {name} INTEGER")
         memory_columns = {row[1] for row in self.connection.execute("PRAGMA table_info(memory)")}
         memory_additions = {
             "stable_key": "TEXT",
@@ -314,14 +338,19 @@ class SQLiteStore:
         self.connection.commit()
         return content, True
 
-    def save_checkpoint(self, checkpoint: dict[str, Any], file_hashes: dict[str, str | None]) -> None:
+    def save_checkpoint(
+        self,
+        checkpoint: dict[str, Any],
+        file_hashes: dict[str, str | None],
+        file_metadata: dict[str, dict[str, int | None]] | None = None,
+    ) -> None:
         self.connection.execute(
             """INSERT INTO checkpoints (
                 id,task_id,objective,route,mode,workspace,completed_json,pending_json,
                 decisions_json,assumptions_json,modified_files_json,git_commit,validation_json,
                 next_action,created_at,workspace_identity,workspace_revision,
-                dependency_fingerprints_json,run_artifacts_json,status,session_id
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                input_fingerprints_json,dependency_fingerprints_json,run_artifacts_json,status,session_id
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 checkpoint["id"], checkpoint["task_id"], checkpoint["objective"], checkpoint["route"],
                 checkpoint["mode"], checkpoint["workspace"], json.dumps(checkpoint["completed"]),
@@ -329,15 +358,17 @@ class SQLiteStore:
                 json.dumps(checkpoint["assumptions"]), json.dumps(checkpoint["modified_files"]),
                 checkpoint.get("git_commit"), json.dumps(checkpoint["validation_results"]),
                 checkpoint["next_action"], checkpoint["created_at"], checkpoint.get("workspace_identity", ""),
-                checkpoint.get("workspace_revision"), json.dumps(checkpoint.get("dependency_fingerprints", {})),
+                checkpoint.get("workspace_revision"), json.dumps(checkpoint.get("input_fingerprints", {})),
+                json.dumps(checkpoint.get("dependency_fingerprints", {})),
                 json.dumps(checkpoint.get("run_artifacts", [])), checkpoint.get("status", "checkpointed"),
                 checkpoint.get("session_id"),
             ),
         )
         for path, sha256 in file_hashes.items():
+            metadata = (file_metadata or {}).get(path, {})
             self.connection.execute(
-                "INSERT INTO checkpoint_files(checkpoint_id,path,sha256) VALUES(?,?,?)",
-                (checkpoint["id"], path, sha256),
+                "INSERT INTO checkpoint_files(checkpoint_id,path,sha256,size,mtime_ns) VALUES(?,?,?,?,?)",
+                (checkpoint["id"], path, sha256, metadata.get("size"), metadata.get("mtime_ns")),
             )
         self.connection.commit()
         self.connection.execute(
@@ -367,6 +398,7 @@ class SQLiteStore:
             "assumptions": "assumptions_json",
             "modified_files": "modified_files_json",
             "validation_results": "validation_json",
+            "input_fingerprints": "input_fingerprints_json",
             "dependency_fingerprints": "dependency_fingerprints_json",
             "run_artifacts": "run_artifacts_json",
         }
@@ -376,6 +408,13 @@ class SQLiteStore:
             item["path"]: item["sha256"]
             for item in self.connection.execute(
                 "SELECT path,sha256 FROM checkpoint_files WHERE checkpoint_id=?", (checkpoint_id,)
+            )
+        }
+        checkpoint["checkpoint_fingerprints"] = dict(checkpoint["file_hashes"])
+        checkpoint["checkpoint_file_metadata"] = {
+            item["path"]: {"size": item["size"], "mtime_ns": item["mtime_ns"]}
+            for item in self.connection.execute(
+                "SELECT path,size,mtime_ns FROM checkpoint_files WHERE checkpoint_id=?", (checkpoint_id,)
             )
         }
         return checkpoint
@@ -424,11 +463,12 @@ class SQLiteStore:
             rows = self.connection.execute("SELECT id FROM checkpoints ORDER BY created_at DESC")
         return [item for row in rows if (item := self.get_checkpoint(row["id"])) is not None]
 
-    def remove_index_file(self, path: str) -> None:
+    def remove_index_file(self, path: str, *, commit: bool = True) -> None:
         if self.fts_available:
             self.connection.execute("DELETE FROM repo_fts WHERE path=?", (path,))
         self.connection.execute("DELETE FROM repo_files WHERE path=?", (path,))
-        self.connection.commit()
+        if commit:
+            self.connection.commit()
 
     def upsert_index_file(
         self,
@@ -442,6 +482,7 @@ class SQLiteStore:
         symbols: list[tuple[str, str, str, int, int, str, str]],
         imports: list[tuple[str, int]],
         git_changed: bool,
+        commit: bool = True,
     ) -> None:
         self.connection.execute(
             """INSERT INTO repo_files(path,sha256,size,mtime_ns,kind,indexed_at,git_changed)
@@ -468,15 +509,17 @@ class SQLiteStore:
             "INSERT INTO repo_imports(path,module,line) VALUES(?,?,?)",
             [(path, module, line) for module, line in imports],
         )
-        self.connection.commit()
+        if commit:
+            self.connection.commit()
 
     def indexed_file(self, path: str) -> dict[str, Any] | None:
         row = self.connection.execute("SELECT * FROM repo_files WHERE path=?", (path,)).fetchone()
         return dict(row) if row else None
 
-    def mark_git_changed(self, path: str, changed: bool) -> None:
+    def mark_git_changed(self, path: str, changed: bool, *, commit: bool = True) -> None:
         self.connection.execute("UPDATE repo_files SET git_changed=? WHERE path=?", (int(changed), path))
-        self.connection.commit()
+        if commit:
+            self.connection.commit()
 
     def index_paths(self, workspace_identity: str | None = None) -> set[str]:
         if workspace_identity is None:
@@ -493,11 +536,36 @@ class SQLiteStore:
         ).fetchone()
         return row["revision"] if row else None
 
-    def save_workspace_revision(self, workspace_identity: str, root: str, revision: str | None) -> None:
+    def save_workspace_revision(
+        self, workspace_identity: str, root: str, revision: str | None, *, commit: bool = True
+    ) -> None:
         self.connection.execute(
             "INSERT INTO workspace_indexes(workspace_identity,root,revision,updated_at) VALUES(?,?,?,?) "
             "ON CONFLICT(workspace_identity) DO UPDATE SET root=excluded.root,revision=excluded.revision,updated_at=excluded.updated_at",
             (workspace_identity, root, revision, utc_now()),
+        )
+        if commit:
+            self.connection.commit()
+
+    def filesystem_manifest(self, workspace_identity: str) -> dict[str, dict[str, Any]]:
+        return {
+            row["path"]: {"size": row["size"], "mtime_ns": row["mtime_ns"], "sha256": row["sha256"]}
+            for row in self.connection.execute(
+                "SELECT path,size,mtime_ns,sha256 FROM workspace_manifest WHERE workspace_identity=?",
+                (workspace_identity,),
+            )
+        }
+
+    def save_filesystem_manifest(
+        self, workspace_identity: str, manifest: dict[str, dict[str, Any]]
+    ) -> None:
+        self.connection.execute("DELETE FROM workspace_manifest WHERE workspace_identity=?", (workspace_identity,))
+        self.connection.executemany(
+            "INSERT INTO workspace_manifest(workspace_identity,path,size,mtime_ns,sha256) VALUES(?,?,?,?,?)",
+            [
+                (workspace_identity, path, item["size"], item["mtime_ns"], item.get("sha256"))
+                for path, item in manifest.items()
+            ],
         )
         self.connection.commit()
 
