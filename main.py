@@ -1,6 +1,7 @@
 """Engineering Router V0 command line."""
 
 import argparse
+import hashlib
 import json
 import sqlite3
 import sys
@@ -25,6 +26,8 @@ from core.scaffold import ensure_project, initialize
 from core.skills import Skill, discover_skills, select_skills
 from core.store import SQLiteStore
 from core.validator import load_validation, write_validation
+from core.workspace import workspace_identity
+from core.security import require_safe_text
 
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -64,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         task_parser.add_argument("--project", default=None)
         task_parser.add_argument("--mode", choices=("read-only", "workspace-write"), default="read-only")
         task_parser.add_argument("--budget", type=int, help="Override estimated context token budget")
+        task_parser.add_argument("--task-id", help="Stable task ID for exact checkpoint restoration")
         if command_name == "run":
             task_parser.add_argument("--dry-run", action="store_true", help="Print compiled task without calling Codex")
 
@@ -77,6 +81,8 @@ def build_parser() -> argparse.ArgumentParser:
     index = commands.add_parser("index", help="Incrementally index a project's repository")
     index.add_argument("--project", default=None)
     index.add_argument("--force", action="store_true", help="Reread and reindex every supported file")
+    index.add_argument("--mode", choices=("read-only", "workspace-write"), default="read-only")
+    index.add_argument("--ignore-file", help="Override the .routerignore file for this index operation")
 
     context = commands.add_parser("context", help="Compile context or manage durable project records")
     context.add_argument("--project", default=None)
@@ -84,12 +90,18 @@ def build_parser() -> argparse.ArgumentParser:
     context.add_argument("--route", choices=ROUTES, default="inspect")
     context.add_argument("--budget", type=int)
     context.add_argument("--mode", choices=("read-only", "workspace-write"), default="read-only")
+    context.add_argument("--task-id", help="Include a checkpoint only for this exact task ID")
     context.add_argument("--list", action="store_true", help="List persistent context records")
     context.add_argument("--add-kind", choices=("constraint", "decision", "assumption", "module_relationship", "reference"))
     context.add_argument("--title")
     context.add_argument("--content")
     context.add_argument("--source", default="")
     context.add_argument("--approved", action="store_true")
+    context.add_argument("--stable-key")
+    context.add_argument("--value")
+    context.add_argument("--unit")
+    context.add_argument("--revision")
+    context.add_argument("--supersedes", type=int)
 
     checkpoint = commands.add_parser("checkpoint", help="Create, list, or show durable task checkpoints")
     checkpoint.add_argument("action", choices=("create", "list", "show"))
@@ -112,6 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--project", default=None)
     resume.add_argument("--dry-run", action="store_true")
     resume.add_argument("--budget", type=int)
+    resume.add_argument("--strategy", choices=("auto", "portable", "native"), help="Resume strategy override")
 
     usage = commands.add_parser("usage", help="Show measured and estimated run usage")
     usage.add_argument("--project", default=None)
@@ -146,15 +159,30 @@ def _build_packet(
     store: SQLiteStore,
     budget: int | None = None,
     checkpoint: dict[str, Any] | None = None,
+    task_id: str | None = None,
+    objective: str | None = None,
 ) -> tuple[TaskPacket, ContextPlan]:
     effective_budget = config.default_token_budget if budget is None else budget
     if effective_budget < 1:
         raise RouterError("Context token budget must be a positive integer.")
     started = time.perf_counter()
+    require_safe_text(task, "user task")
     project = load_project(config.projects_dir, name, store)
+    workspace = project.source_workspace if mode == "read-only" else project.write_workspace
+    if workspace is None:
+        raise RouterError("Workspace-write requires write_workspace in project.yaml.")
+    index_result = RepositoryIndexer().refresh(
+        workspace,
+        store,
+        exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+        ignore_file=config.routerignore_file,
+    )
     skills, skill_disk_reads = _selected_skills(config, route, store)
     if checkpoint is None:
-        checkpoint = latest_valid_checkpoint(store, task)
+        checkpoint = latest_valid_checkpoint(store, task_id)
+    if checkpoint and task_id and task.strip() != checkpoint["objective"].strip():
+        raise RouterError("This task ID is already bound to a different objective; use the original task objective to resume it.")
+    revision = index_result.git_revision
     context_plan = build_context_plan(
         task,
         project,
@@ -162,9 +190,32 @@ def _build_packet(
         store,
         token_budget=effective_budget,
         checkpoint=checkpoint,
-        router_file_reads=project.files_read + skill_disk_reads,
+        router_file_reads=(
+            project.files_read + skill_disk_reads + index_result.file_reads + index_result.hashes_calculated
+        ),
+        workspace_identity=index_result.workspace_identity,
+        module_aliases=config.module_aliases,
+        workspace_revision=revision,
     )
     context_plan = replace(context_plan, preparation_seconds=time.perf_counter() - started)
+    dependency_fingerprints: dict[str, str] = {}
+    for document in project.documents:
+        dependency_fingerprints[str(document.path.resolve())] = (
+            "text:" + hashlib.sha256(document.content.encode("utf-8")).hexdigest()
+        )
+    for skill in skills:
+        dependency_fingerprints[str(skill.path.resolve())] = (
+            "text:" + hashlib.sha256(skill.content.encode("utf-8")).hexdigest()
+        )
+    for reference in context_plan.references:
+        reference_path = reference.get("path", "").split("#L", 1)[0]
+        candidate = Path(reference_path)
+        if candidate.is_absolute():
+            continue
+        indexed_path = f"{index_result.workspace_identity}::{reference_path}"
+        indexed = store.indexed_file(indexed_path)
+        if indexed and indexed.get("sha256"):
+            dependency_fingerprints[str((workspace / reference_path).resolve())] = indexed["sha256"]
     packet = compile_task(
         task,
         route,
@@ -173,6 +224,11 @@ def _build_packet(
         skills,
         context_plan=context_plan,
         token_budget=effective_budget,
+        task_id=task_id,
+        objective=objective or (checkpoint["objective"] if checkpoint else task),
+        workspace_identity=index_result.workspace_identity,
+        workspace_revision=revision,
+        dependency_fingerprints=dependency_fingerprints,
     )
     return packet, context_plan
 
@@ -181,22 +237,79 @@ def _print_packet(packet: TaskPacket) -> None:
     print(_json(packet.to_dict()))
 
 
-def _auto_checkpoint(store: SQLiteStore, packet: TaskPacket, run_id: str, returncode: int | None, error: str | None) -> str:
-    detail = error or f"Codex stopped with status {returncode}."
+def _auto_checkpoint(
+    store: SQLiteStore,
+    packet: TaskPacket,
+    run_id: str,
+    run_dir: Path,
+    status: str,
+    returncode: int | None,
+    error: str | None,
+    *,
+    session_id: str | None = None,
+    previous: dict[str, Any] | None = None,
+) -> str:
+    store.update_task_status(packet.task_id, status, run_id)
+    detail = error or f"Codex process status: {status} (return code {returncode})."
+    prior_files = previous.get("modified_files", []) if previous else []
+    modified = sorted(set(prior_files + git_modified_files(Path(packet.workspace))))
+    pending = list(previous.get("pending", [])) if previous else []
+    if not pending:
+        pending = ["Review the saved Codex output and validate the engineering result."]
+    completed = list(previous.get("completed", [])) if previous else []
+    decisions = list(previous.get("decisions", [])) if previous else []
+    assumptions = list(previous.get("assumptions", [])) if previous else []
+    if error:
+        assumption = "The Codex attempt did not complete successfully; no new engineering progress is inferred."
+    else:
+        assumption = "No additional engineering steps are inferred from process output."
+    if assumption not in assumptions:
+        assumptions.append(assumption)
+    dependencies = dict(previous.get("dependency_fingerprints", {})) if previous else {}
+    for path, fingerprint in packet.dependency_fingerprints.items():
+        dependencies.setdefault(path, fingerprint)
+    workspace = Path(packet.workspace).resolve()
+    for external_path in [*packet.project_context_files, *(item.get("path", "") for item in packet.skills)]:
+        candidate = Path(external_path).expanduser()
+        if candidate.is_absolute() and candidate.resolve().is_file():
+            dependencies.setdefault(str(candidate.resolve()), None)
+    for reference in packet.context_references:
+        reference_path = reference.get("path", "").split("#L", 1)[0]
+        candidate = Path(reference_path)
+        if candidate.is_absolute():
+            if candidate.resolve().is_file():
+                dependencies.setdefault(str(candidate.resolve()), None)
+            continue
+        full_path = (workspace / candidate).resolve()
+        if workspace in full_path.parents and full_path.is_file():
+            dependencies.setdefault(str(full_path), None)
+    artifact_paths = list(previous.get("run_artifacts", [])) if previous else []
+    artifact_paths.extend([
+        str(run_dir), str(run_dir / "task.json"), str(run_dir / "packet.json"),
+        str(run_dir / "context_references.json"), str(run_dir / "events.jsonl"),
+        str(run_dir / "stdout.jsonl"), str(run_dir / "stderr.txt"),
+        str(run_dir / "partial_output.txt"), str(run_dir / "output.txt"),
+        str(run_dir / "usage.json"), str(run_dir / "validation.json"),
+    ])
     checkpoint = create_checkpoint(
         store,
-        Path(packet.workspace),
-        task_id=f"interrupted-{run_id}",
-        objective=packet.user_task,
+        workspace,
+        project=packet.project,
+        task_id=packet.task_id,
+        objective=packet.objective,
         route=packet.route,
         mode=packet.mode,
-        completed=[],
-        pending=["Review the saved run output and continue the requested task."],
-        decisions=[],
-        assumptions=["The interrupted Codex attempt may be incomplete."],
-        modified_files=git_modified_files(Path(packet.workspace)),
-        validation_results=[detail],
-        next_action=f"Review run {run_id} artifacts, then continue from the pending step.",
+        completed=completed,
+        pending=pending,
+        decisions=decisions,
+        assumptions=assumptions,
+        modified_files=modified,
+        validation_results=(list(previous.get("validation_results", [])) if previous else []) + [detail],
+        next_action=(previous.get("next_action") if previous else "Review the saved Codex output and validate the engineering result."),
+        dependency_fingerprints=dependencies,
+        run_artifacts=list(dict.fromkeys(artifact_paths)),
+        status=status,
+        session_id=session_id,
     )
     return checkpoint["id"]
 
@@ -272,18 +385,39 @@ def _handle_plan_or_run(args: argparse.Namespace, config: AppConfig, *, execute:
             mode=args.mode,
             store=store,
             budget=args.budget,
+            task_id=args.task_id,
         )
         if not execute or args.dry_run:
             _print_packet(packet)
             return 0
-        result = CodexAdapter(config.codex_executable, config.codex_model).execute(packet, config.runs_dir, store)
+        store.ensure_task({
+            "task_id": packet.task_id, "project": packet.project, "objective": packet.objective,
+            "route": packet.route, "mode": packet.mode, "workspace": packet.workspace,
+            "workspace_identity": packet.workspace_identity,
+        })
+        previous = latest_valid_checkpoint(store, packet.task_id)
+
+        def periodic_checkpoint(run_id: str, run_dir: Path, status: str, session_id: str | None) -> None:
+            _auto_checkpoint(
+                store, packet, run_id, run_dir, status, None, None,
+                session_id=session_id, previous=previous,
+            )
+
+        result = CodexAdapter(config.codex_executable, config.codex_model).execute(
+            packet, config.runs_dir, store, checkpoint_callback=periodic_checkpoint,
+            session_strategy=config.codex_session_strategy,
+        )
         report = write_validation(result)
+        checkpoint_id = _auto_checkpoint(
+            store, packet, result.run_id, result.run_dir, result.status, result.returncode,
+            result.error, session_id=result.session_id if result.native_resumable else None, previous=previous,
+        )
+        store.update_task_status(packet.task_id, result.status, result.run_id)
         print(f"Run: {result.run_id}")
+        print(f"Task ID: {packet.task_id}")
+        print(f"Checkpoint: {checkpoint_id}")
         print(f"Artifacts: {result.run_dir}")
         print(f"Validation: {report['status']} (process/artifact checks only)")
-        if result.returncode != 0 or result.error:
-            checkpoint_id = _auto_checkpoint(store, packet, result.run_id, result.returncode, result.error)
-            print(f"Interrupted task checkpoint: {checkpoint_id}")
         if result.error:
             print(f"Error: {result.error}", file=sys.stderr)
         if result.output:
@@ -319,7 +453,10 @@ def _handle_history(args: argparse.Namespace, config: AppConfig) -> int:
         task_path = run_dir / "task.json"
         task = json.loads(task_path.read_text(encoding="utf-8")) if task_path.is_file() else {}
         validation = load_validation(run_dir) or {}
-        print(f"{run_dir.name} | {validation.get('status', 'incomplete')} | {task.get('project', '?')} | {task.get('route', '?')} | {task.get('user_task', '')}")
+        usage_path = run_dir / "usage.json"
+        usage = json.loads(usage_path.read_text(encoding="utf-8")) if usage_path.is_file() else {}
+        status = usage.get("execution_status", validation.get("status", "incomplete"))
+        print(f"{run_dir.name} | {status} | {task.get('project', '?')} | {task.get('route', '?')} | {task.get('user_task', '')}")
     if not run_dirs:
         print("No runs found.")
     return 0
@@ -353,8 +490,11 @@ def _handle_doctor(config: AppConfig, json_output: bool) -> int:
         print(f"PyYAML {yaml.__version__}: ok")
         print(f"SQLite {sqlite3.sqlite_version}, FTS5: {'available' if fts_available else 'unavailable (lexical fallback)'}")
         print(f"Codex {capabilities.version or 'unavailable'}: {'ready' if capabilities.available else 'not ready'}")
+        print(f"Native resume with current workspace and sandbox: {'yes' if capabilities.native_resume_compatible else 'no'}")
         for option, available in capabilities.options.items():
             print(f"  {option}: {'yes' if available else 'no'}")
+        for option, available in (capabilities.resume_options or {}).items():
+            print(f"  resume {option}: {'yes' if available else 'no'}")
         if capabilities.detail:
             print(f"  detail: {capabilities.detail}")
     return 0 if report["python_supported"] and capabilities.available else 1
@@ -364,11 +504,15 @@ def _handle_index(args: argparse.Namespace, config: AppConfig) -> int:
     name = _project_name(config, args.project)
     project = load_project(config.projects_dir, name)
     with SQLiteStore(project.project_dir) as store:
+        workspace = project.source_workspace if args.mode == "read-only" else project.write_workspace
+        if workspace is None:
+            raise RouterError("Workspace-write indexing requires write_workspace in project.yaml.")
         result = RepositoryIndexer().refresh(
-            project.source_workspace,
+            workspace,
             store,
             force=args.force,
             exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+            ignore_file=Path(args.ignore_file).expanduser().resolve() if args.ignore_file else config.routerignore_file,
         )
         print(_json(result.to_dict()))
     return 0
@@ -384,7 +528,11 @@ def _handle_context(args: argparse.Namespace, config: AppConfig) -> int:
         if args.add_kind:
             if not args.title or args.content is None:
                 raise RouterError("context --add-kind requires --title and --content.")
-            record_id = store.add_memory(args.add_kind, args.title, args.content, args.source, args.approved)
+            record_id = store.add_memory(
+                args.add_kind, args.title, args.content, args.source, args.approved,
+                stable_key=args.stable_key, value=args.value, unit=args.unit, revision=args.revision,
+                supersedes_id=args.supersedes,
+            )
             print(f"Added {args.add_kind} record {record_id} to local project memory.")
             return 0
         if args.list:
@@ -393,13 +541,27 @@ def _handle_context(args: argparse.Namespace, config: AppConfig) -> int:
         if not args.task:
             raise RouterError("context requires --task, --list, or --add-kind.")
         task = " ".join(args.task)
+        require_safe_text(task, "context request")
+        workspace = project.source_workspace if args.mode == "read-only" else project.write_workspace
+        if workspace is None:
+            raise RouterError("Workspace-write context requires write_workspace in project.yaml.")
+        index_result = RepositoryIndexer().refresh(
+            workspace, store,
+            exclude_paths=(config.projects_dir, config.runs_dir, config.skills_dir),
+            ignore_file=config.routerignore_file,
+        )
         skills, skill_disk_reads = _selected_skills(config, args.route, store)
-        checkpoint = latest_valid_checkpoint(store, task)
+        checkpoint = latest_valid_checkpoint(store, args.task_id)
         plan = build_context_plan(
             task, project, skills, store,
             token_budget=effective_budget,
             checkpoint=checkpoint,
-            router_file_reads=project.files_read + skill_disk_reads,
+            router_file_reads=(
+                project.files_read + skill_disk_reads + index_result.file_reads + index_result.hashes_calculated
+            ),
+            workspace_identity=index_result.workspace_identity,
+            module_aliases=config.module_aliases,
+            workspace_revision=index_result.git_revision,
         )
         print(_json(plan.to_dict()))
     return 0
@@ -447,6 +609,7 @@ def _handle_checkpoint(args: argparse.Namespace, config: AppConfig) -> int:
         checkpoint = create_checkpoint(
             store,
             workspace,
+            project=name,
             task_id=args.task_id,
             objective=args.objective,
             route=args.route,
@@ -471,10 +634,7 @@ def _handle_resume(args: argparse.Namespace, config: AppConfig) -> int:
         expected_workspace = project.source_workspace if checkpoint["mode"] == "read-only" else project.write_workspace
         if expected_workspace is None or Path(checkpoint["workspace"]).resolve() != expected_workspace.resolve():
             raise RouterError("Checkpoint workspace differs from current project.yaml; restore that workspace configuration first.")
-        task = (
-            f"Resume checkpoint {checkpoint['id']} for task {checkpoint['task_id']}. "
-            f"Continue the objective by following the saved next action: {checkpoint['next_action']}"
-        )
+        task = checkpoint["objective"]
         packet, _ = _build_packet(
             config,
             name=name,
@@ -484,18 +644,40 @@ def _handle_resume(args: argparse.Namespace, config: AppConfig) -> int:
             store=store,
             budget=args.budget,
             checkpoint=checkpoint,
+            task_id=checkpoint["task_id"],
+            objective=checkpoint["objective"],
         )
         if args.dry_run:
             _print_packet(packet)
             return 0
-        result = CodexAdapter(config.codex_executable, config.codex_model).execute(packet, config.runs_dir, store)
+        store.ensure_task({
+            "task_id": packet.task_id, "project": packet.project, "objective": packet.objective,
+            "route": packet.route, "mode": packet.mode, "workspace": packet.workspace,
+            "workspace_identity": packet.workspace_identity,
+        })
+        def periodic_checkpoint(run_id: str, run_dir: Path, status: str, session_id: str | None) -> None:
+            _auto_checkpoint(
+                store, packet, run_id, run_dir, status, None, None,
+                session_id=session_id, previous=checkpoint,
+            )
+
+        result = CodexAdapter(config.codex_executable, config.codex_model).execute(
+            packet, config.runs_dir, store, checkpoint_callback=periodic_checkpoint,
+            session_strategy=args.strategy or config.codex_session_strategy,
+            resume_session_id=checkpoint.get("session_id"),
+            resume_requested=True,
+        )
         report = write_validation(result)
+        next_checkpoint_id = _auto_checkpoint(
+            store, packet, result.run_id, result.run_dir, result.status, result.returncode,
+            result.error, session_id=result.session_id if result.native_resumable else None, previous=checkpoint,
+        )
+        store.update_task_status(packet.task_id, result.status, result.run_id)
         print(f"Resumed checkpoint {checkpoint['id']} in new run {result.run_id}")
+        print(f"Task ID: {packet.task_id}")
+        print(f"Checkpoint: {next_checkpoint_id}")
         print(f"Artifacts: {result.run_dir}")
         print(f"Validation: {report['status']} (process/artifact checks only)")
-        if result.returncode != 0 or result.error:
-            checkpoint_id = _auto_checkpoint(store, packet, result.run_id, result.returncode, result.error)
-            print(f"Interrupted task checkpoint: {checkpoint_id}")
         if result.error:
             print(f"Error: {result.error}", file=sys.stderr)
         if result.output:
@@ -511,7 +693,7 @@ def _handle_usage(args: argparse.Namespace, config: AppConfig) -> int:
         metrics = record["metrics"]
         print(f"{record['run_id']} ({record['created_at']})")
         for key in (
-            "input_tokens", "cached_input_tokens", "output_tokens", "estimated_input_tokens",
+            "execution_status", "input_tokens", "cached_input_tokens", "output_tokens", "estimated_input_tokens",
             "estimated_context_tokens", "execution_duration_seconds", "context_preparation_seconds",
             "router_file_reads", "codex_file_reads", "adapter_retries", "codex_internal_retries",
         ):

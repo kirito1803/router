@@ -1,0 +1,25 @@
+# Router V0 Reliability Review
+
+## Scope
+
+This review compares the repository at external baseline commit `31a8ead68bf8c318c9f5131507f259a4a79827b4` with the V0.1 changes. Findings below were confirmed by source inspection and reproduced with regression tests where practical.
+
+## Confirmed findings
+
+| ID | Severity | Confirmed issue in baseline | V0.1 correction |
+| --- | --- | --- | --- |
+| R1 | High | `core/executor.py` used buffered `subprocess.run(capture_output=True)`, so long tasks had no durable incremental stream evidence and Ctrl+C did not explicitly clean up the Codex process group. Partial final output could be lost. | `Popen` now drains both pipes concurrently, writes each line to durable run artifacts, captures partial assistant text, handles process interruption/cleanup, and reports four distinct outcomes without retries. Mock tests cover partial output, interruption, and usage exhaustion. |
+| R2 | High | `latest_valid_checkpoint()` matched objective words or task-ID substrings. `_auto_checkpoint()` minted a new task ID and replaced the objective with attempt text, so interrupted work was not a stable task. | Checkpoint lookup requires an exact task ID; packets retain task ID and original objective. Run/resume attempts keep one ID and structured checkpoints include workspace/revision, dependency hashes, status, and artifact paths. Tests prove unrelated shared terms do not restore a checkpoint. |
+| R3 | High | Repository discovery used `os.walk` without Git ignore rules, custom ignores, credential screening, or symlink containment. Relative-path-only SQLite keys could mix source and write-workspace results. | Indexing now applies Git ignore and `.routerignore`, sensitive-path/content screening, resolved-path containment, and per-workspace identities. Git revision changes use `git diff` to update only changed files. Context compilation refreshes the selected workspace first and searches only that identity. Regression tests cover ignored credentials, sensitive source text, symlink escape, source/write isolation, and unchanged-file reuse across revisions. |
+| R4 | High | Context compilation could use old index data without refreshing the active workspace, and one global relative-path index did not identify the source revision. | `plan`, `run`, `context --task`, and `resume` refresh before compiling. Index identity includes canonical workspace path; Git diff incrementally refreshes changed files between revisions. Checkpoints validate Git revision, workspace identity, modified files, and dependency fingerprints. |
+| R5 | Medium | Automatic checkpoints contained only a basic file-hash list; no task table, periodic handoff, run artifact list, or conservative distinction between recorded progress and inferred progress existed. | Tasks are persisted in SQLite; initial and 30-second checkpoints preserve only explicitly recorded progress; automatic checkpoints record run artifacts and process/validation evidence while leaving engineering review pending. |
+| R6 | Medium | Retrieval tokenization used ASCII-only terms, Python symbols omitted qualified names/end lines, and context included the first 12,000 characters of a matching file. | Retrieval is Unicode-aware with configurable bilingual aliases. AST records now carry qualified names, line ranges, signatures, and imports; context includes matching symbol bodies or short text excerpts. |
+| R7 | Medium | All stored `constraint` records were included as mandatory, even when unapproved; there was no stable-key conflict or supersession model. | Memory records carry stable keys, values/units, approval state, revision, and supersession. Only active approved revision-valid constraints are mandatory; conflicts require explicit supersession. |
+| R8 | Medium | SQLite used `CREATE TABLE IF NOT EXISTS` but had no schema migration or index namespace version. | Additive migrations run automatically. Legacy global index rows are dropped as rebuildable data; existing memory/usage/checkpoints remain. Legacy checkpoints are retained but flagged for review. |
+| R9 | Medium | The opt-in live test compared a checkpoint containing a random answer marker with an intentionally uninformed baseline, so it did not provide equivalent task information or a meaningful engineering-quality comparison. | The live test now uses a fixed engineering calculation task and rubric, the same model and committed fixture revision, randomized fresh-variant order, measured usage fields, and conditional native continuation. It remains opt-in and reports unavailable metrics honestly. |
+
+## Verification status
+
+- Offline regression suite: 28 tests, with the authorized-account live comparison skipped unless `ROUTER_LIVE_ACCEPTANCE=1`.
+- The installed Codex CLI's `exec resume --help` was inspected. It lacks `--cd` and `--sandbox`; native continuation is therefore not considered safe/compatible on this installation. `auto` uses portable checkpoint restoration.
+- No live benchmark was run as part of the offline regression pass. No token savings or quality improvement are claimed from unmeasured executions.

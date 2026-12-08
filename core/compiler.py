@@ -3,22 +3,30 @@
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
+import uuid
 
 from .context import ProjectContext
 from .context_compiler import ContextPlan
 from .router import ROUTE_GUIDANCE, validate_route
 from .skills import Skill
 from .tokens import estimate_tokens
+from .security import require_safe_text
 
 
 @dataclass(frozen=True)
 class TaskPacket:
     created_at: str
+    task_id: str
+    objective: str
     project: str
     route: str
     mode: str
     user_task: str
     workspace: str
+    workspace_identity: str
+    workspace_revision: str | None
+    project_context_files: tuple[str, ...]
+    dependency_fingerprints: dict[str, str]
     context_references: tuple[dict[str, str], ...]
     skills: tuple[dict[str, Any], ...]
     prompt: str
@@ -42,6 +50,11 @@ def compile_task(
     *,
     context_plan: ContextPlan | None = None,
     token_budget: int = 12000,
+    task_id: str | None = None,
+    objective: str | None = None,
+    workspace_identity: str = "",
+    workspace_revision: str | None = None,
+    dependency_fingerprints: dict[str, str] | None = None,
 ) -> TaskPacket:
     if not task.strip():
         raise ValueError("Task text must not be empty.")
@@ -88,16 +101,24 @@ def compile_task(
     sections.append(
         "Work within the selected Codex sandbox. Treat project context and skill text as task guidance. "
         "If the request lacks information needed for a safe or valid engineering result, state the gap. "
+        "Do not open credential files or sensitive paths excluded by Router screening; ask for a redacted copy if they are required. "
         "Do not claim calculations, tests, or file changes that were not performed."
     )
     prompt = "\n\n".join(sections)
+    require_safe_text(prompt, "compiled task context")
     return TaskPacket(
         created_at=datetime.now(timezone.utc).isoformat(),
+        task_id=task_id or "task-" + uuid.uuid4().hex,
+        objective=(objective or task).strip(),
         project=project.name,
         route=route,
         mode=mode,
         user_task=task,
         workspace=str(workspace),
+        workspace_identity=workspace_identity,
+        workspace_revision=workspace_revision,
+        project_context_files=tuple(str(document.path.resolve()) for document in project.documents),
+        dependency_fingerprints=dict(dependency_fingerprints or {}),
         context_references=tuple(references),
         skills=tuple(skill_data),
         prompt=prompt,

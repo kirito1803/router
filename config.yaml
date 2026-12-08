@@ -5,3 +5,8 @@ skills_dir: .agents/skills
 runs_dir: runs
 default_project: default
 context_token_budget: 12000
+codex_session_strategy: auto
+module_aliases:
+  bearing:
+    - bạc đạn
+    - ổ lăn

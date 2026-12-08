@@ -1,15 +1,13 @@
-# Router V0
+# Engineering Router V0.1
 
-Engineering Router is a local Python CLI for routing engineering tasks to the installed Codex CLI. It keeps task context, project memory, checkpoints, index data, execution logs, and usage reports on disk. Routing is manual and does not need a separate LLM.
+Engineering Router is a local Python CLI for reusable engineering task routing, project context, durable checkpoints, and execution through the installed Codex CLI. It is a personal productivity tool. Routing is manual and does not require a separate LLM.
 
-## Requirements
+## Requirements and setup
 
-- Windows with PowerShell
+- Windows and PowerShell
 - Python 3.11+
-- Codex CLI for execution (`codex exec`); use `doctor` to check the installed options
-- PyYAML for configuration and project files
-
-Install and initialize:
+- Codex CLI, authenticated through its supported sign-in flow for real execution
+- PyYAML (the only runtime dependency)
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -17,91 +15,138 @@ python main.py init
 python main.py doctor
 ```
 
-Sign in through the supported CLI flow with `codex login` if needed. Router leaves authentication with Codex; `doctor` checks installed command capabilities but does not inspect credentials or account access.
+`init` creates only missing starter files and never overwrites project YAML or Markdown. Set `projects/<name>/project.yaml` to a read-only `workspace` and, when needed, a separate non-overlapping `write_workspace` copy. Approved project context remains human-authored and Router does not update it automatically.
 
-`init` creates missing starter files and a `default` project. It never overwrites existing project YAML or Markdown. Add project context to `projects/<name>/project.yaml` and Markdown files there. Project context and run directories are ignored by Git by default.
-
-The starter config selects `gpt-5.6-terra`, which passed the live acceptance check in this environment. Change or remove `codex_model` if your account/workspace supports a different model or if availability changes. Available models depend on the signed-in account and workspace; see [Codex with a ChatGPT plan](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan).
+`doctor` checks the installed CLI's version and help before execution. Authentication remains with Codex. Router does not store credentials, rotate accounts, bypass sandbox limits, or retry usage exhaustion.
 
 ## Commands
 
 ```powershell
 python main.py --help
+python main.py init --project pump-test --workspace D:/work/pump-test
 python main.py projects
-python main.py projects add pump-test --workspace D:/work/pump-test
 python main.py projects show pump-test
 
 python main.py skills
 python main.py skills show "Mechanical calculations"
 
 python main.py index --project pump-test
+python main.py index --project pump-test --mode workspace-write
 python main.py context --project pump-test --route design --task "Review the pump mounting options" --budget 8000
-python main.py context --add-kind constraint --title "Envelope" --content "Maximum width is 500 mm" --approved --project pump-test
+python main.py context --project pump-test --route review --task-id bracket-v1 --task "Continue bracket review"
+$revision = (git -C D:/work/pump-test rev-parse HEAD).Trim()
+python main.py context --add-kind constraint --title "Envelope" --content "Maximum width is 500 mm" `
+  --stable-key envelope.max_width --value 500 --unit mm --revision $revision --approved --project pump-test
 python main.py context --list --project pump-test
 
 python main.py plan --project pump-test --route calculate "Estimate shaft torque from the supplied load"
 python main.py run --project pump-test --route inspect --mode read-only --dry-run "Inspect the supplied assembly"
-python main.py run --project pump-test --route design --mode read-only "Propose a new mounting bracket"
+python main.py run --project pump-test --route design --mode workspace-write --task-id bracket-v1 "Complete bracket design"
 
-python main.py checkpoint create --project pump-test --task-id bracket-v1 --route design --mode read-only `
-  --objective "Complete bracket design" --completed "Measured interface" --pending "Check clearance" `
-  --decision "Use two fasteners" --assumption "Static load only" --modified-file bracket.py `
-  --validation "Syntax check passed" --next-action "Run interference review"
 python main.py checkpoint list --project pump-test
-python main.py resume 20261208T010203Z-ab12cd34 --project pump-test --dry-run
+python main.py checkpoint show <checkpoint-id> --project pump-test
+python main.py resume <checkpoint-id> --project pump-test --dry-run
+python main.py resume <checkpoint-id> --project pump-test --strategy portable
 python main.py usage --project pump-test
 python main.py history --limit 10
-python main.py doctor
 ```
 
-Routes are `inspect`, `design`, `motion`, `calculate`, `research`, and `review`. Planning and running require an explicit route. `plan` and `--dry-run` show the whole compiled packet without calling Codex.
+Valid routes are `inspect`, `design`, `motion`, `calculate`, `research`, and `review`. `plan` and `run --dry-run` print the compiled packet without calling Codex. Packets display a task ID; pass it with `--task-id` to bind future attempts to that task and preserve its original objective.
 
-## Projects and safe write mode
+When an execution finishes, Router prints its task ID and checkpoint ID. Resume by checkpoint ID. For a direct new attempt, use the same task ID and original objective. Automatic restoration never matches on similar wording.
 
-`projects add NAME` creates `project.yaml` and `context.md` only when missing. The project YAML's `workspace` points to the source project and defaults to the Router repository. Read-only execution uses Codex's `read-only` sandbox.
+Workspace-write requires a separate, existing `write_workspace`. Router rejects a path that overlaps source and uses Codex's `workspace-write` sandbox. Do not point it at the only copy of engineering files.
 
-Workspace-write requires `write_workspace` in `project.yaml`. Set it to an existing directory that is separate from and does not contain the source `workspace`. Use a dedicated working copy or scratch directory. Router rejects overlapping paths and never writes approved project context for you. Codex is launched with its supported `workspace-write` sandbox; Router never uses sandbox bypass flags.
+## Context and ignore rules
 
-After setting that field, pass `--mode workspace-write` to `run` and `checkpoint create` to work in the designated copy.
+Each compile refreshes the index for the selected workspace before retrieval. Index identities include the canonical workspace path, separating source/write copies. Git HEAD is stored separately so `git diff` can reindex changed files while reusing unchanged files across revisions.
 
-## Durable context and checkpoints
+The indexer honors Git ignore rules, skips common generated directories and sensitive credential paths/content, rejects symlinks that resolve outside the workspace, and also reads an exclusion-only `.routerignore` at the workspace root. Example:
 
-The account-independent store is `projects/<name>/.router/state.sqlite3`. It contains project constraints, approved decisions, assumptions, module relationships, repository index records, checkpoints, usage, and a stat-validated cache of project/skill text. Human-readable project context remains in YAML/Markdown. SQLite FTS5 is used when available; otherwise context lookup falls back to simple lexical matching.
+```text
+# Local generated or sensitive content
+exports/
+customer-dumps/
+*.local.json
+```
 
-`checkpoint create` records the task ID/objective, completed and pending steps, decisions, assumptions, modified-file hashes, Git commit when available, validation results, and next action. `resume ID` validates file hashes, compiles the saved state into a new Codex invocation, and uses an ephemeral CLI session. A changed or missing modified file makes the checkpoint stale. Restore manually by reviewing or creating a new checkpoint if it is stale.
+Set `routerignore_file` in `config.yaml` to use a shared ignore file, or pass `--ignore-file` to `index` for a one-off refresh. Secret-path exclusions cannot be overridden. The screen is heuristic, and the Codex CLI still has file access granted by its sandbox; the compiled prompt tells Codex not to open credential paths.
 
-Run `index` after relevant repository changes. The indexer checks Git changes and file metadata first, rereads changed files only, parses changed Python files with `ast`, and stores file hashes/symbols. Router project context, run logs, and skills are excluded from the repository index because they have their own context path. Context selection is lexical and budgeted. `context` shows the selected context and the estimate. Constraints, the current request, selected skills, and the relevant checkpoint are retained even if they exceed the configured soft budget; the packet reports this.
+`module_aliases` in `config.yaml` maps canonical module names to bilingual retrieval terms, for example:
 
-## Run artifacts and usage
+```yaml
+module_aliases:
+  bearing:
+    - bạc đạn
+    - ổ lăn
+```
 
-Each execution gets a new `runs/<timestamp>-<id>/` containing `task.json`, `packet.json`, `context_references.json`, `capabilities.json`, `events.jsonl`, `stdout.jsonl`, `stderr.txt`, `output.txt`, `usage.json`, and `validation.json`. `error.txt` is written on failure. Runs are not retried automatically; save a checkpoint and resume after an interrupted or exhausted run.
+Project context is loaded from `projects/<name>/project.yaml` and top-level Markdown/YAML files. Reusable skills are discovered from `.agents/skills/**/SKILL.md`. The five starter skills cover Blender inspection, mechanical design, animation, mechanical calculations, and engineering design review.
 
-Codex token counts are marked measured only when JSONL usage events expose them. Otherwise the CLI records unavailable values and gives a separate rough estimate based on prompt characters divided by four. Router reports its own file reads and timing. Codex file-read and internal retry counts remain unavailable if the installed CLI does not expose them. Failed/interrupted executions save an automatic pending checkpoint and stop without retrying. The estimate is not a tokenizer measurement and Router makes no general claim of token savings or quality improvement.
+Context priority is approved project constraints, current request, exact-task valid checkpoint, selected skills, relevant symbols/files, then matching historical memory. Unconfirmed constraints are review notes, not mandatory facts. Superseded and revision-mismatched constraints are labeled when relevant. Python context includes qualified symbol names, line ranges, imports, and selected bodies rather than an arbitrary file prefix.
 
-## Tests
+## Persistent memory and checkpoints
 
-Run the offline test suite, including the mock execution test:
+Project state is stored locally in `projects/<name>/.router/state.sqlite3`. It includes structured memory, tasks, checkpoints, namespaced repository indexes, a stat-validated project/skill text cache, and usage reports. SQLite FTS5 is used where available; otherwise retrieval falls back to local lexical search.
+
+Structured constraints can record a stable key, value, unit, approval state, source reference, Git revision, and a superseded record. Conflicting active values for one stable key require an explicit `--supersedes <record-id>` after review. Memory updates are manual.
+
+Checkpoints preserve the original task ID/objective, user-recorded completed steps and decisions, pending steps, assumptions, modified-file hashes, dependency fingerprints, Git revision, validation notes, run artifact paths, status, and a native session ID when supported. Router records an initial handoff checkpoint and periodic checkpoints during long runs. It does not infer task progress from partial output; successful process completion still leaves engineering review pending.
+
+To resume:
+
+```powershell
+python main.py checkpoint list --project pump-test
+python main.py resume <checkpoint-id> --project pump-test --dry-run
+python main.py resume <checkpoint-id> --project pump-test
+```
+
+Restore verifies the workspace identity, Git revision, modified files, and context dependencies. Changed inputs produce a review error rather than silently restoring stale state.
+
+## Session strategy and usage
+
+`codex_session_strategy` accepts `auto`, `portable`, or `native`. `auto` enables native continuation only when installed `codex exec resume --help` exposes the options needed to preserve the selected workspace and sandbox. Otherwise, Router uses a fresh ephemeral invocation with portable checkpoint context. A per-resume override is available with `--strategy`.
+
+On the CLI inspected for this V0.1 update, `exec resume` lacks `--cd` and `--sandbox`; native continuation is therefore reported incompatible and `auto` chooses portable restoration. Use `python main.py doctor` to check your installation.
+
+Execution is streamed through `Popen` into `runs/<timestamp>-<id>/`: task and packet JSON, context references, capabilities, JSONL events, stdout JSONL, stderr, partial/final output, usage, validation, and errors. Status distinguishes completed, failed, interrupted, and usage-exhausted runs. There are no automatic retries.
+
+Codex-reported input, cached input, output tokens, and file reads are measured only when JSONL exposes them. Character-based token estimates are approximate and separately labeled. Router measures context preparation and file reads. Do not treat estimates as measured token savings.
+
+## SQLite migration
+
+Router applies additive migrations on first use and sets SQLite `user_version` to 5. Before upgrading an existing working copy, make a backup:
+
+```powershell
+Copy-Item projects/pump-test/.router/state.sqlite3 projects/pump-test/.router/state.sqlite3.pre-v0.1.bak
+```
+
+Migrations retain persistent memory, usage, project/skill text cache, and checkpoint records. The old global relative-path index is derived data and is deleted because it cannot distinguish workspaces or revisions; `plan`, `run`, `context`, or `index` rebuilds the selected index. Existing checkpoints are kept but marked legacy because they lack workspace identity and dependency fingerprints. Review/recreate them rather than restoring them automatically. Approved state on existing memory rows is preserved.
+
+## Tests and benchmark
+
+Run all offline tests, including mocked execution, streaming, task restoration, security/index isolation, memory conflict, migration, and symbol retrieval:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-An optional live acceptance check can compare a baseline Codex call with a resumed call in fresh sessions. It uses the configured Codex account and may consume account usage. In PowerShell, enable it explicitly and choose an account-supported model if needed:
+The live comparison remains explicitly opt-in because it uses the signed-in Codex account and consumes usage:
 
 ```powershell
 $env:ROUTER_LIVE_ACCEPTANCE = "1"
-$env:ROUTER_LIVE_MODEL = "gpt-5.6-terra"
+$env:ROUTER_LIVE_MODEL = "<model supported by this account>"
 python -m unittest tests.test_live_acceptance -v
 Remove-Item Env:ROUTER_LIVE_ACCEPTANCE, Env:ROUTER_LIVE_MODEL
 ```
 
-See `tests/test_live_acceptance.py`. The check reports its concrete size and rubric measurements and does not generalize them to other tasks.
+It compares a full-context fresh baseline and fresh Router checkpoint execution on the same committed fixture, with a conditional native-continuation arm when supported. It reports quality rubric results, measured token fields, estimates, file reads, and overhead without generalizing results. See [BENCHMARK_METHODOLOGY.md](BENCHMARK_METHODOLOGY.md).
 
 ## Limitations
 
-- One local user; no GUI, vector database, job queue, or external LLM API.
-- Context relevance uses lexical matches and repository metadata, not semantic search.
-- Token estimates are approximate. Model completion quality requires an explicit task rubric.
-- Codex authentication and availability are owned by the installed CLI. Router does not store credentials or rotate accounts.
-- A successful process or validator report does not establish engineering correctness, safety, or standards compliance.
-- Context and logs can contain sensitive project information; they remain local and are excluded from Git by default.
+- One local user; no GUI, vector database, queue, cloud sync, or external LLM routing API.
+- Secret screening is heuristic; it does not guarantee detection of every credential format or impose a filesystem deny list on Codex.
+- Git revision checks are strict. Relevant uncommitted files are also fingerprinted; any changed HEAD requires review.
+- Token estimates vary by model tokenizer. File reads and internal retries may not be exposed by the installed CLI.
+- Process/artifact validation is not engineering validation for calculations, CAD geometry, safety, standards, or manufacturability.
+- The opt-in benchmark is a functional example, not a statistically significant savings or quality study.

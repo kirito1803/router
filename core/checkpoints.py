@@ -11,6 +11,7 @@ from typing import Any
 from .errors import RouterError
 from .router import ROUTES, validate_route
 from .store import SQLiteStore
+from .workspace import git_revision, workspace_identity
 
 
 def _hash_file(path: Path) -> str:
@@ -21,14 +22,12 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _hash_text_file(path: Path) -> str:
+    return hashlib.sha256(path.read_text(encoding="utf-8").encode("utf-8")).hexdigest()
+
+
 def _git_commit(workspace: Path) -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=workspace, capture_output=True, text=True, timeout=10, check=False
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    return git_revision(workspace)
 
 
 def git_modified_files(workspace: Path) -> list[str]:
@@ -62,6 +61,11 @@ def create_checkpoint(
     modified_files: list[str],
     validation_results: list[str],
     next_action: str,
+    project: str = "",
+    dependency_fingerprints: dict[str, str | None] | None = None,
+    run_artifacts: list[str] | None = None,
+    status: str = "checkpointed",
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     workspace = workspace.resolve()
     if not task_id.strip() or not objective.strip():
@@ -82,21 +86,39 @@ def create_checkpoint(
             hashes[relative] = None
         normalized_files.append(relative)
 
+    dependencies: dict[str, str | None] = {}
+    for item, expected in (dependency_fingerprints or {}).items():
+        raw_candidate = Path(item).expanduser()
+        candidate = raw_candidate.resolve() if raw_candidate.is_absolute() else (workspace / raw_candidate).resolve()
+        if not raw_candidate.is_absolute() and workspace not in candidate.parents:
+            raise RouterError(f"Checkpoint dependency must be inside the workspace unless explicitly absolute: {item}")
+        key = str(candidate) if raw_candidate.is_absolute() else candidate.relative_to(workspace).as_posix()
+        dependencies[key] = expected if expected is not None else (_hash_file(candidate) if candidate.is_file() else None)
+
+    revision = _git_commit(workspace)
+
     checkpoint = {
         "id": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8],
         "task_id": task_id.strip(),
+        "project": project,
         "objective": objective.strip(),
         "route": route,
         "mode": mode,
         "workspace": str(workspace),
+        "workspace_identity": workspace_identity(workspace),
+        "workspace_revision": revision,
         "completed": completed,
         "pending": pending,
         "decisions": decisions,
         "assumptions": assumptions,
         "modified_files": normalized_files,
-        "git_commit": _git_commit(workspace),
+        "git_commit": revision,
         "validation_results": validation_results,
         "next_action": next_action.strip(),
+        "dependency_fingerprints": dependencies,
+        "run_artifacts": list(run_artifacts or []),
+        "status": status,
+        "session_id": session_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     store.save_checkpoint(checkpoint, hashes)
@@ -108,6 +130,16 @@ def create_checkpoint(
 def validate_checkpoint(checkpoint: dict[str, Any]) -> tuple[bool, list[str]]:
     workspace = Path(checkpoint["workspace"]).resolve()
     issues = []
+    if not workspace.is_dir():
+        return False, [f"Checkpoint workspace is missing: {workspace}"]
+    revision = _git_commit(workspace)
+    stored_identity = checkpoint.get("workspace_identity", "")
+    if not stored_identity:
+        issues.append("Checkpoint predates workspace identity validation; review and recreate it before restoration.")
+    elif stored_identity != workspace_identity(workspace):
+        issues.append("Workspace identity or Git revision changed since checkpoint.")
+    if checkpoint.get("workspace_revision") != revision:
+        issues.append("Git revision changed since checkpoint; review dependent files before restoration.")
     for relative, expected in checkpoint.get("file_hashes", {}).items():
         path = (workspace / relative).resolve()
         if workspace not in path.parents:
@@ -119,6 +151,18 @@ def validate_checkpoint(checkpoint: dict[str, Any]) -> tuple[bool, list[str]]:
             issues.append(f"File is missing: {relative}")
         elif _hash_file(path) != expected:
             issues.append(f"File changed since checkpoint: {relative}")
+    for relative, expected in checkpoint.get("dependency_fingerprints", {}).items():
+        raw_path = Path(relative)
+        path = raw_path.resolve() if raw_path.is_absolute() else (workspace / raw_path).resolve()
+        if not raw_path.is_absolute() and workspace not in path.parents:
+            issues.append(f"Dependency path escaped workspace: {relative}")
+        elif expected is None:
+            if path.exists():
+                issues.append(f"Dependency file appeared since checkpoint: {relative}")
+        elif not path.is_file():
+            issues.append(f"Dependency file is missing: {relative}")
+        elif (("text:" + _hash_text_file(path)) if expected.startswith("text:") else _hash_file(path)) != expected:
+            issues.append(f"Dependency file changed since checkpoint: {relative}")
     return not issues, issues
 
 
@@ -144,22 +188,27 @@ def checkpoint_context(checkpoint: dict[str, Any]) -> str:
             "Confirmed decisions:\n" + ("\n".join(f"- {item}" for item in checkpoint["decisions"]) or "- None recorded"),
             "Assumptions:\n" + ("\n".join(f"- {item}" for item in checkpoint["assumptions"]) or "- None recorded"),
             "Modified files and checkpoint hashes:\n" + json.dumps(checkpoint["file_hashes"], ensure_ascii=False),
+            "Context dependency fingerprints:\n" + json.dumps(checkpoint.get("dependency_fingerprints", {}), ensure_ascii=False),
             f"Git commit: {checkpoint.get('git_commit') or 'not available'}",
+            f"Checkpoint status: {checkpoint.get('status', 'legacy')}",
+            "Run artifacts:\n" + ("\n".join(f"- {item}" for item in checkpoint.get("run_artifacts", [])) or "- None recorded"),
             "Validation results:\n" + ("\n".join(f"- {item}" for item in checkpoint["validation_results"]) or "- None recorded"),
             f"Next recommended action: {checkpoint['next_action']}",
         ]
     )
 
 
-def latest_valid_checkpoint(store: SQLiteStore, task: str = "") -> dict[str, Any] | None:
-    normalized_task = task.lower()
-    for checkpoint in store.list_checkpoints():
-        valid, _ = validate_checkpoint(checkpoint)
-        if valid and (
-            not normalized_task
-            or checkpoint["task_id"].lower() in normalized_task
-            or any(word in normalized_task for word in checkpoint["objective"].lower().split() if len(word) > 3)
-        ):
-            checkpoint["valid"] = True
-            return checkpoint
-    return None
+def latest_valid_checkpoint(store: SQLiteStore, task_id: str | None = None) -> dict[str, Any] | None:
+    """Automatically restore only an exact task ID; objective similarity is not identity."""
+    if not task_id:
+        return None
+    checkpoints = store.list_checkpoints(task_id)
+    if not checkpoints:
+        return None
+    checkpoint = checkpoints[0]
+    valid, issues = validate_checkpoint(checkpoint)
+    checkpoint["valid"] = valid
+    checkpoint["validation_issues"] = issues
+    if not valid:
+        raise RouterError("Checkpoint for this exact task ID requires review: " + "; ".join(issues))
+    return checkpoint

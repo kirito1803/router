@@ -70,7 +70,7 @@ def collect_usage(
         "output_tokens": _metric(output_tokens, "Codex JSON usage event" if output_tokens is not None else "unavailable", "measured" if output_tokens is not None else "unavailable"),
         "estimated_input_tokens": _metric(estimated_input_tokens, "prompt characters divided by four", "estimated"),
         "estimated_context_tokens": _metric(context_estimated_tokens, "selected context characters divided by four", "estimated"),
-        "router_file_reads": _metric(router_file_reads, "Router context and skill reads"),
+        "router_file_reads": _metric(router_file_reads, "Router context, skill, index text, and hash reads"),
         "codex_file_reads": _metric(codex_file_reads, "Codex JSON events" if codex_file_reads is not None else "not exposed by this Codex CLI", "measured" if codex_file_reads is not None else "unavailable"),
         "adapter_retries": _metric(0, "Router single-attempt policy"),
         "codex_internal_retries": _metric(None, "not exposed by this Codex CLI", "unavailable"),
