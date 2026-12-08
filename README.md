@@ -1,4 +1,4 @@
-# Engineering Router V0
+# Router V0
 
 Engineering Router is a local Python CLI for routing engineering tasks to the installed Codex CLI. It keeps task context, project memory, checkpoints, index data, execution logs, and usage reports on disk. Routing is manual and does not need a separate LLM.
 
